@@ -30,6 +30,7 @@ from homeassistant.helpers.restore_state import RestoreEntity
 from . import (
     CONTROL_MODE_BANG_BANG,
     CONTROL_MODE_PWM,
+    DEFAULT_AIR_COIL_HEATING_MAX_WATER,
     DEFAULT_AIR_COIL_MEASURED_WATER_SENSOR,
     DEFAULT_AIR_COIL_REQUESTED_WATER_SENSOR,
     DEFAULT_PWM_ACTUATOR_DELAY,
@@ -45,7 +46,7 @@ from . import (
 )
 from .heat_pump import HeatPumpController
 from .helpers import air_coil_heating_suppressed
-from .room_recovery import RecoveryPlan, RoomRecovery
+from .room_recovery import RecoveryPlan, RoomRecovery, next_schedule_off
 from .thermal_conditions import ThermalCompensation
 from .pro.pwm import (
     calculate_on_time_minutes,
@@ -105,6 +106,7 @@ class ThermozonaThermostat(ClimateEntity, RestoreEntity):
         setback_schedule: str | None = None,
         setback_c: float = 1.0,
         schedule_recovery: dict[str, Any] | None = None,
+        air_coil_heating_max_water_c: float | None = None,
     ) -> None:
         """Initialize the thermostat."""
         self.hass = hass
@@ -174,12 +176,21 @@ class ThermozonaThermostat(ClimateEntity, RestoreEntity):
         self._recovery = (RoomRecovery(schedule_recovery) if schedule_recovery
                           and schedule_recovery.get("enabled") and setback_schedule else None)
         self._recovery_task: asyncio.Task | None = None
+        self._recovery_schedule: dict[str, Any] | None = None
+        self._recovery_schedule_version: Any = None
+        self._recovery_schedule_refresh_at: datetime | None = None
+        self._recovery_schedule_error: str | None = None
         self._pwm_thermal = ThermalCompensation()
         self._air_coil_requested_water_sensor = (
             air_coil_requested_water_sensor or DEFAULT_AIR_COIL_REQUESTED_WATER_SENSOR
         )
         self._air_coil_measured_water_sensor = (
             air_coil_measured_water_sensor or DEFAULT_AIR_COIL_MEASURED_WATER_SENSOR
+        )
+        self._air_coil_heating_max_water_c = (
+            DEFAULT_AIR_COIL_HEATING_MAX_WATER
+            if air_coil_heating_max_water_c is None
+            else air_coil_heating_max_water_c
         )
         self._floor_material = (floor_material or "").lower() or None
         self._cooling_dewpoint_margin = (
@@ -199,7 +210,9 @@ class ThermozonaThermostat(ClimateEntity, RestoreEntity):
         self._pwm_integral_mode: HVACMode | None = None
         self._pwm_duty_cycle = 0.0
         self._pwm_comfort_limited = False
+        self._forced_idle_latched = False
         self._pwm_comfort_hold_until: datetime | None = None
+        self._pwm_last_off_at: datetime | None = None
         self._last_control_time: datetime | None = None
 
     async def async_added_to_hass(self) -> None:
@@ -342,8 +355,9 @@ class ThermozonaThermostat(ClimateEntity, RestoreEntity):
             "setback_schedule": self._setback_schedule,
             "setback_c": self._setback_c,
             "setback_active": self.schedule_setback > 0,
-            "scheduled_target_temperature": self.target_temperature,
+            "scheduled_target_temperature": self.scheduled_target_temperature,
             "recovery_enabled": self._recovery is not None,
+            "recovery_schedule_error": self._recovery_schedule_error,
             "recovery_active": recovery.active,
             "recovery_start": None if recovery.start is None else recovery.start.isoformat(),
             "recovery_ready_at": None if recovery.ready_at is None else recovery.ready_at.isoformat(),
@@ -384,6 +398,9 @@ class ThermozonaThermostat(ClimateEntity, RestoreEntity):
             "air_coil_heat_suppressed": (
                 self._air_coil_heat_suppressed if self._zone_type == "air_coil" else None
             ),
+            "air_coil_heating_max_water_c": (
+                self._air_coil_heating_max_water_c if self._zone_type == "air_coil" else None
+            ),
             "zone_solar_weight": round(self._zone_solar_weight, 2),
             "zone_type": self._zone_type,
             "price_charging_enabled": self._price_charging_enabled,
@@ -397,14 +414,14 @@ class ThermozonaThermostat(ClimateEntity, RestoreEntity):
         }
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
-        """Set new target temperature."""
+        """Set the saved comfort temperature, independently of adjustments."""
         if (temperature := kwargs.get(ATTR_TEMPERATURE)) is None:
             _LOGGER.warning("No temperature provided in set_temperature call")
             return
 
         previous = self._attr_target_temperature
         self._attr_target_temperature = min(
-            self._attr_max_temp, float(temperature) + self.schedule_setback
+            self._attr_max_temp, max(self._attr_min_temp, float(temperature))
         )
         if abs(self._attr_target_temperature - previous) > PWM_TARGET_RESET_DELTA:
             self._reset_pwm_state(reset_integral=True)
@@ -421,10 +438,14 @@ class ThermozonaThermostat(ClimateEntity, RestoreEntity):
         heating = mode in {"heat", "auto"} and not (
             mode == "auto" and self._controller._last_auto_effective_mode == HVACMode.COOL
         )
+        now = datetime.now(timezone.utc)
+        ready_at = None if schedule is None else getattr(schedule, "attributes", {}).get("next_event")
+        if self._setback_schedule and self._setback_schedule.startswith("schedule."):
+            ready_at = self._recovery_schedule_end(now)
         return self._recovery.plan(
-            now=datetime.now(timezone.utc),
+            now=now,
             schedule_on=schedule is not None and schedule.state == "on",
-            ready_at=None if schedule is None else getattr(schedule, "attributes", {}).get("next_event"),
+            ready_at=ready_at,
             current=self.current_temperature, target=self._attr_target_temperature,
             setback=self._setback_c, enabled=heating and self._manual_mode != HVACMode.OFF,
             cycle_minutes=self._pwm_cycle_time_minutes if self._control_mode == CONTROL_MODE_PWM else 0,
@@ -432,6 +453,49 @@ class ThermozonaThermostat(ClimateEntity, RestoreEntity):
             blocked_windows=self._controller.hot_water.reserved_windows() if self._controller.hot_water else [],
             thermal_factor=self._recovery_compensation().factor,
         )
+
+    def _recovery_schedule_end(self, now: datetime) -> datetime | None:
+        """Resolve a real absence end, including adjacent blocks and days."""
+        if self._recovery_schedule is None:
+            return None
+        zone = getattr(getattr(self.hass, "config", None), "time_zone", "UTC")
+        return next_schedule_off(self._recovery_schedule, now, zone)
+
+    async def _async_refresh_recovery_schedule(self) -> None:
+        """Read the public schedule service; never interpret midnight as an end."""
+        if (self._recovery is None or not self._setback_schedule
+                or not self._setback_schedule.startswith("schedule.") or self._is_removing
+                or self._manual_mode == HVACMode.OFF or self.current_temperature is None
+                or self._controller.space_heating_suspended
+                or self._controller.get_operation_mode() not in {"heat", "auto"}):
+            return
+        now = datetime.now(timezone.utc)
+        state = self.hass.states.get(self._setback_schedule)
+        version = getattr(state, "last_updated", None)
+        if (self._recovery_schedule_refresh_at is not None
+                and now < self._recovery_schedule_refresh_at
+                and version == self._recovery_schedule_version):
+            return
+        self._recovery_schedule_version = version
+        self._recovery_schedule_refresh_at = now + timedelta(minutes=1)
+        try:
+            async with asyncio.timeout(5):
+                response = await self.hass.services.async_call(
+                    "schedule", "get_schedule", {"entity_id": self._setback_schedule},
+                    blocking=True, return_response=True,
+                )
+            definition = response[self._setback_schedule]
+            zone = getattr(getattr(self.hass, "config", None), "time_zone", "UTC")
+            next_schedule_off(definition, now, zone)
+        except Exception as exc:
+            self._recovery_schedule = None
+            if self._recovery_schedule_error is None:
+                _LOGGER.warning("%s: Could not read recovery schedule: %s", self._attr_name, exc)
+            self._recovery_schedule_error = "schedule_unavailable"
+            return
+        self._recovery_schedule = definition
+        self._recovery_schedule_error = None
+        self._recovery_schedule_refresh_at = now + timedelta(minutes=5)
 
     def _recovery_compensation(self) -> ThermalCompensation:
         """Compare learned warming with the conditions it was actually observed in."""
@@ -491,7 +555,12 @@ class ThermozonaThermostat(ClimateEntity, RestoreEntity):
 
     @property
     def target_temperature(self) -> float:
-        """Display the scheduled comfort target, retaining the underlying setting."""
+        """Expose the saved comfort temperature for thermostat controls."""
+        return self._attr_target_temperature
+
+    @property
+    def scheduled_target_temperature(self) -> float:
+        """Apply the absence schedule without changing the editable base."""
         return max(self._attr_min_temp, self._attr_target_temperature - self.schedule_setback)
 
     @property
@@ -512,7 +581,7 @@ class ThermozonaThermostat(ClimateEntity, RestoreEntity):
     @property
     def effective_target_temperature(self) -> float:
         """Apply temporary headroom without changing the saved comfort target."""
-        return self.target_temperature + self.price_charging_boost
+        return self.scheduled_target_temperature + self.price_charging_boost
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Set HVAC mode."""
@@ -544,6 +613,7 @@ class ThermozonaThermostat(ClimateEntity, RestoreEntity):
 
     async def _control_heating(self) -> None:
         """Control the heating based on configured strategy."""
+        await self._async_refresh_recovery_schedule()
         setback = self.schedule_setback
         if setback != self._last_setback:
             self._last_setback = setback
@@ -717,7 +787,8 @@ class ThermozonaThermostat(ClimateEntity, RestoreEntity):
             requested = self._entity_temperature(self._air_coil_requested_water_sensor)
             measured = self._entity_temperature(self._air_coil_measured_water_sensor)
             suppressed = air_coil_heating_suppressed(
-                requested, measured, self._air_coil_heat_suppressed
+                requested, measured, self._air_coil_heat_suppressed,
+                max_water_c=self._air_coil_heating_max_water_c,
             )
             if suppressed != self._air_coil_heat_suppressed:
                 _LOGGER.info(
@@ -874,6 +945,13 @@ class ThermozonaThermostat(ClimateEntity, RestoreEntity):
             cycle_start=self._pwm_cycle_start,
             on_time=self._pwm_on_time,
         )
+        if should_be_on and not active_before:
+            ready_at = self._pwm_restart_at(now)
+            pulse_end = self._pwm_cycle_start + self._pwm_on_time
+            should_be_on = (
+                now >= ready_at
+                and pulse_end - now >= timedelta(minutes=self._pwm_min_on_time_minutes)
+            )
         await self._set_circuits_state(should_be_on)
 
         if should_be_on:
@@ -1033,6 +1111,10 @@ class ThermozonaThermostat(ClimateEntity, RestoreEntity):
         self, state: bool, *, force_idle: bool = False
     ) -> bool:
         """Set all circuits to the specified state."""
+        was_active = self._circuits_are_active()
+        force_shared_idle = force_idle and (
+            not self._forced_idle_latched or not self._circuits_are_confirmed_off()
+        )
         for circuit_entity_id in self._circuits:
             try:
                 domain, _, _ = circuit_entity_id.partition(".")
@@ -1074,10 +1156,15 @@ class ThermozonaThermostat(ClimateEntity, RestoreEntity):
                     exc,
                 )
 
+        if not state and was_active and self._circuits_are_confirmed_off():
+            self._pwm_last_off_at = datetime.now(timezone.utc)
         if not state and self._manual_mode == HVACMode.OFF:
             self._attr_hvac_action = HVACAction.OFF
 
-        await self._controller.async_update_heat_pump_state(force_idle=force_idle)
+        # Repeated updates from an already stopped zone must not cancel another
+        # zone's shared demand hold. A new stop or reopened circuit still does.
+        self._forced_idle_latched = force_idle and not state
+        await self._controller.async_update_heat_pump_state(force_idle=force_shared_idle)
         return self._circuits_are_active() if state else self._circuits_are_confirmed_off()
 
     def _circuits_are_active(self) -> bool:
@@ -1114,6 +1201,39 @@ class ThermozonaThermostat(ClimateEntity, RestoreEntity):
     def control_mode(self) -> str:
         """Return control mode for coordination logic."""
         return self._control_mode
+
+    def next_pwm_demand_start(self, now: datetime) -> datetime | None:
+        """Return the next possible pulse while a nonzero PWM cycle is enabled."""
+        if (
+            self._control_mode != CONTROL_MODE_PWM
+            or self._manual_mode == HVACMode.OFF
+            or self._pwm_comfort_limited
+            or self._pwm_cycle_start is None
+            or self._pwm_on_time <= timedelta()
+        ):
+            return None
+        ready_at = self._pwm_restart_at(now)
+        minimum_on = timedelta(minutes=self._pwm_min_on_time_minutes)
+        if ready_at + minimum_on <= self._pwm_cycle_start + self._pwm_on_time:
+            return ready_at
+        next_cycle = self._pwm_cycle_start + timedelta(minutes=self._pwm_cycle_time_minutes)
+        start = max(next_cycle, ready_at)
+        return start if start + minimum_on <= next_cycle + self._pwm_on_time else None
+
+    def _pwm_restart_at(self, now: datetime) -> datetime:
+        """Respect elapsed electrical OFF time, not only nominal PWM timing."""
+        if self._circuits_are_active():
+            return now
+        last_off = self._pwm_last_off_at
+        for entity_id in self._circuits:
+            state = self.hass.states.get(entity_id)
+            changed = getattr(state, "last_changed", None)
+            if (state is not None and state.state == "off" and changed is not None
+                    and changed.tzinfo is not None and changed <= now):
+                last_off = changed if last_off is None else max(last_off, changed)
+        if last_off is None:
+            return now
+        return max(now, last_off + timedelta(minutes=self._pwm_min_off_time_minutes))
 
     @property
     def hvac_mode(self) -> HVACMode:

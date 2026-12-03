@@ -89,6 +89,7 @@ DEFAULT_PRICE_COAST_HOURS = 6.0
 DEFAULT_PRICE_MIN_SPREAD = 0.03
 CONF_AIR_COIL_REQUESTED_WATER_SENSOR = "air_coil_requested_water_sensor"
 CONF_AIR_COIL_MEASURED_WATER_SENSOR = "air_coil_measured_water_sensor"
+CONF_AIR_COIL_HEATING_MAX_WATER = "air_coil_heating_max_water_c"
 CONF_FLOOR_MATERIAL = "floor_material"
 CONF_COOLING_DEWPOINT_MARGIN = "cooling_dewpoint_margin"
 CONF_COOLING_DEWPOINT_PROTECTION = "cooling_dewpoint_protection"
@@ -143,6 +144,7 @@ DEFAULT_ZONE_FLOW_WEIGHT = 1.0
 DEFAULT_ZONE_SOLAR_WEIGHT = 1.0
 DEFAULT_AIR_COIL_REQUESTED_WATER_SENSOR = "sensor.thermozona_flow_temperature"
 DEFAULT_AIR_COIL_MEASURED_WATER_SENSOR = "sensor.heatpump_heating_out"
+DEFAULT_AIR_COIL_HEATING_MAX_WATER = 27.0
 CONF_HYSTERESIS = "hysteresis"
 CONF_SETBACK_SCHEDULE = "setback_schedule"
 CONF_SETBACK_C = "setback_c"
@@ -365,6 +367,10 @@ ZONE_SCHEMA = vol.Schema(
             CONF_AIR_COIL_MEASURED_WATER_SENSOR,
             default=DEFAULT_AIR_COIL_MEASURED_WATER_SENSOR,
         ): cv.entity_id,
+        vol.Optional(
+            CONF_AIR_COIL_HEATING_MAX_WATER,
+            default=DEFAULT_AIR_COIL_HEATING_MAX_WATER,
+        ): vol.All(vol.Coerce(_finite_float), vol.Range(min=20, max=60)),
         vol.Optional(CONF_FLOOR_MATERIAL): cv.string,
         vol.Optional(CONF_COOLING_DEWPOINT_MARGIN): vol.All(
             vol.Coerce(float),

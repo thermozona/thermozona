@@ -6,6 +6,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import (
+    CONF_AIR_COIL_HEATING_MAX_WATER,
     CONF_AIR_COIL_MEASURED_WATER_SENSOR,
     CONF_AIR_COIL_REQUESTED_WATER_SENSOR,
     CONF_CONTROL_MODE,
@@ -92,6 +93,7 @@ async def async_setup_entry(
                 air_coil_measured_water_sensor=config.get(
                     CONF_AIR_COIL_MEASURED_WATER_SENSOR
                 ),
+                air_coil_heating_max_water_c=config.get(CONF_AIR_COIL_HEATING_MAX_WATER),
                 price_charging=config.get(CONF_PRICE_CHARGING, False),
                 setback_schedule=config.get(CONF_SETBACK_SCHEDULE),
                 setback_c=config.get(CONF_SETBACK_C, 1.0),

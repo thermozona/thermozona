@@ -1,8 +1,9 @@
 """Regression coverage for learned room recovery without physical device calls."""
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 import sys
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
+from zoneinfo import ZoneInfo
 
 import pytest
 import voluptuous as vol
@@ -11,12 +12,57 @@ from custom_components.thermozona import CONFIG_SCHEMA
 from custom_components.thermozona import room_recovery as module
 from custom_components.thermozona.price_charging import PriceSlot
 from custom_components.thermozona.room_recovery import (
-    HeatingRate, RoomRecovery, learn_heating_rate, overlap_seconds,
+    HeatingRate, RoomRecovery, learn_heating_rate, next_schedule_off, overlap_seconds,
 )
 from custom_components.thermozona.thermal_conditions import ThermalReference
 
 UTC = timezone.utc
 END = datetime(2026, 11, 9, 17, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("end", ["24:00", "23:59:59.999999", time.max])
+@pytest.mark.parametrize("day", [20, 21, 22, 23])
+def test_recovery_merges_full_day_absence_through_monday(end, day):
+    zone = ZoneInfo("Europe/Amsterdam")
+    weekly = {name: [{"from": "00:00", "to": end}]
+              for name in ("friday", "saturday", "sunday", "monday")}
+    now = datetime(2026, 11, day, 23, tzinfo=zone)
+    assert next_schedule_off(weekly, now, "Europe/Amsterdam") == datetime(
+        2026, 11, 24, tzinfo=zone
+    ).astimezone(UTC)
+
+
+def test_recovery_merges_adjacent_blocks_but_preserves_real_gap():
+    weekly = {"monday": [{"from": "08:00", "to": "12:00"},
+                          {"from": "12:00", "to": "17:00"},
+                          {"from": "17:02", "to": "24:00"}]}
+    assert next_schedule_off(weekly, END - timedelta(hours=6), "UTC") == END
+    assert next_schedule_off(weekly, END + timedelta(minutes=1), "UTC") is None
+
+
+@pytest.mark.parametrize("month,day", [(3, 28), (10, 24)])
+def test_recovery_weekly_boundary_uses_local_time_across_dst(month, day):
+    zone = ZoneInfo("Europe/Amsterdam")
+    weekly = {"saturday": [{"from": "00:00", "to": "24:00"}],
+              "sunday": [{"from": "00:00", "to": "08:00"}]}
+    now = datetime(2026, month, day, 23, tzinfo=zone)
+    expected = datetime(2026, month, day + 1, 8, tzinfo=zone).astimezone(UTC)
+    assert next_schedule_off(weekly, now, "Europe/Amsterdam") == expected
+
+
+@pytest.mark.parametrize("stamp", ["2026-03-22T23:59:00+01:00", "2026-10-24T23:59:00+02:00"])
+def test_recovery_always_absent_has_no_artificial_horizon_end(stamp):
+    weekly = {day: [{"from": "00:00", "to": "24:00"}] for day in module.WEEKDAYS}
+    assert next_schedule_off(weekly, datetime.fromisoformat(stamp), "Europe/Amsterdam") is None
+
+
+@pytest.mark.parametrize("weekly", [None, {}, {"monday": None},
+    {"monday": [{"from": "broken", "to": "17:00"}]},
+    {"monday": [{"from": "18:00", "to": "17:00"}]},
+])
+def test_recovery_rejects_unreadable_weekly_schedule(weekly):
+    with pytest.raises((ValueError, TypeError)):
+        next_schedule_off(weekly, END, "UTC")
 
 
 def plan(manager=None, **changes):

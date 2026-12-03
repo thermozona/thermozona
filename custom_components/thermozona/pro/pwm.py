@@ -59,11 +59,19 @@ def calculate_pwm_duty(
         limit = 100 / abs(pwm_ki)
         updated_integral = max(-limit, min(limit, updated_integral))
         previous_integral = max(-limit, min(limit, pwm_integral))
+        previous_output = p_output + pwm_ki * previous_integral
         candidate_output = p_output + pwm_ki * updated_integral
         integral_change = pwm_ki * (updated_integral - previous_integral)
-        if ((candidate_output > 100 and integral_change > 0)
-                or (candidate_output < 0 and integral_change < 0)):
-            updated_integral = previous_integral
+        # Retain the part of a step that reaches the limit; discarding the whole
+        # step can leave a long PWM cycle permanently below full or above zero.
+        if candidate_output > 100 and integral_change > 0:
+            updated_integral = (
+                previous_integral if previous_output >= 100 else (100 - p_output) / pwm_ki
+            )
+        elif candidate_output < 0 and integral_change < 0:
+            updated_integral = (
+                previous_integral if previous_output <= 0 else -p_output / pwm_ki
+            )
 
     i_output = pwm_ki * updated_integral
     duty_cycle = compensate_duty(p_output + i_output, thermal_factor)
