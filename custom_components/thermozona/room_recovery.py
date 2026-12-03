@@ -4,15 +4,63 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 import logging
 import math
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from .price_charging import PriceSlot, average_price
 from .thermal_conditions import ThermalReference
 
 _LOGGER = logging.getLogger(__name__)
+
+WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+
+def next_schedule_off(
+    weekly: dict[str, Any], now: datetime, timezone_name: str,
+) -> datetime | None:
+    """Return the end of the current merged weekly ON interval in UTC."""
+    if not isinstance(weekly, dict) or not any(day in weekly for day in WEEKDAYS):
+        raise ValueError("Invalid weekly schedule")
+    zone = ZoneInfo(timezone_name)
+    local_date = now.astimezone(zone).date()
+    intervals = []
+    horizon = datetime.combine(
+        local_date + timedelta(days=10), time.min, tzinfo=zone,
+    ).astimezone(timezone.utc)
+    for offset in range(-1, 10):
+        day = local_date + timedelta(days=offset)
+        blocks = weekly.get(WEEKDAYS[day.weekday()], [])
+        if not isinstance(blocks, list):
+            raise ValueError("Invalid schedule blocks")
+        for block in blocks:
+            if not isinstance(block, dict):
+                raise ValueError("Invalid schedule block")
+            start_value, end_value = block["from"], block["to"]
+            start = start_value if isinstance(start_value, time) else time.fromisoformat(start_value)
+            finish = (time.max if end_value in ("24:00", "24:00:00") else
+                      end_value if isinstance(end_value, time) else time.fromisoformat(end_value))
+            if start.tzinfo is not None or finish.tzinfo is not None or finish <= start:
+                raise ValueError("Invalid schedule interval")
+            left = datetime.combine(day, start, tzinfo=zone).astimezone(timezone.utc)
+            right = datetime.combine(
+                day + timedelta(days=1) if finish == time.max else day,
+                time.min if finish == time.max else finish, tzinfo=zone,
+            ).astimezone(timezone.utc)
+            intervals.append((left, right))
+    merged = []
+    for left, right in sorted(intervals):
+        if merged and left <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], right))
+        else:
+            merged.append((left, right))
+    for left, right in merged:
+        if left <= now < right:
+            # An always-on week has no actual end; the generated horizon is not one.
+            return right if right < horizon else None
+    return None
 
 
 @dataclass(frozen=True)

@@ -125,6 +125,7 @@ class HeatPumpController:
         self._pump_state: str = "idle"
         self._last_any_circuit_on: datetime | None = None
         self._all_circuits_off_since: datetime | None = None
+        self._demand_hold_allowed = True
         self._demand_off_task: asyncio.Task | None = None
         self._shutting_down = False
         self._startup_guard_enabled = False
@@ -1420,7 +1421,11 @@ class HeatPumpController:
             ):
                 if self._all_circuits_off_since is None:
                     self._all_circuits_off_since = now
-                if now - self._all_circuits_off_since < self._demand_off_delay:
+                    self._demand_hold_allowed = self._can_bridge_pwm_gap(now)
+                if (
+                    self._demand_hold_allowed
+                    and now - self._all_circuits_off_since < self._demand_off_delay
+                ):
                     _LOGGER.debug(
                         "%s: All circuits off, but within %s delay — keeping demand",
                         DOMAIN,
@@ -1442,6 +1447,22 @@ class HeatPumpController:
             self._all_circuits_off_since = None
             self._update_pump_status(False, None)
             self._mark_flow_command_inactive()
+
+    def _can_bridge_pwm_gap(self, now: datetime) -> bool:
+        """Keep grouped PWM demand only across an imminent planned pulse."""
+        if self._entry_config.get(CONF_PWM_STAGGERING, DEFAULT_PWM_STAGGERING):
+            return True
+        pwm_zones = [
+            zone for zone in self._thermostats
+            if getattr(zone, "control_mode", None) == CONTROL_MODE_PWM
+        ]
+        if not pwm_zones:
+            return True
+        return any(
+            (start := zone.next_pwm_demand_start(now)) is not None
+            and timedelta() <= start - now <= self._demand_off_delay
+            for zone in pwm_zones
+        )
 
     def _schedule_demand_off_recheck(self, now: datetime) -> None:
         """Re-evaluate when the demand off-delay expires."""

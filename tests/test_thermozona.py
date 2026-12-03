@@ -184,6 +184,7 @@ def test_default_air_coil_sensors_preserve_existing_configuration():
 
     assert zone["air_coil_requested_water_sensor"] == "sensor.thermozona_flow_temperature"
     assert zone["air_coil_measured_water_sensor"] == "sensor.heatpump_heating_out"
+    assert zone["air_coil_heating_max_water_c"] == 27.0
 
 
 @pytest.mark.parametrize(
@@ -1073,6 +1074,211 @@ async def test_demand_hold_does_not_delay_explicit_shutdown(fake_hass):
     assert controller._demand_off_task is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["heat", "cool"])
+@pytest.mark.parametrize("inactive_reason", ["manual_off", "missing_temperature"])
+async def test_inactive_zone_updates_preserve_another_zones_demand_hold(
+    fake_hass, monkeypatch, mode, inactive_reason
+):
+    clock = SimpleNamespace(now=datetime(2026, 11, 13, 12, tzinfo=timezone.utc))
+    monkeypatch.setattr(
+        heat_pump_module, "datetime", SimpleNamespace(now=lambda _tz: clock.now)
+    )
+    config = _config(demand_off_delay_minutes=4, heat_pump_mode="sensor.mode")
+    config["zones"]["other"] = {"circuits": ["switch.other"]}
+    controller = HeatPumpController(fake_hass, config)
+    inactive = _create_thermostat(fake_hass, controller)
+    fake_hass.states.set("sensor.mode", mode)
+    fake_hass.states.set("sensor.outside", "10")
+    fake_hass.states.set("switch.zone_1", "off")
+    fake_hass.states.set("switch.other", "on")
+    if inactive_reason == "manual_off":
+        fake_hass.states.set("sensor.living", "21")
+        inactive._manual_mode = HVACMode.OFF
+    controller.update_zone_status("other", target=21, current=19, active=True)
+    await controller.async_update_heat_pump_state()
+    await inactive._control_heating()
+
+    fake_hass.states.set("switch.other", "off")
+    await controller.async_update_heat_pump_state()
+    task = controller._demand_off_task
+    assert task is not None
+    for _ in range(3):
+        clock.now += timedelta(minutes=1)
+        await inactive._control_heating()
+        assert controller._pump_state == mode
+        assert controller._demand_off_task is task
+
+    fake_hass.states.set("switch.other", "on")
+    await controller.async_update_heat_pump_state()
+    await asyncio.sleep(0)
+    assert task.cancelled()
+    assert controller._pump_state == mode
+
+    fake_hass.states.set("switch.other", "off")
+    await controller.async_update_heat_pump_state()
+    clock.now += timedelta(minutes=4)
+    await inactive._control_heating()
+    await asyncio.sleep(0)
+    assert controller._pump_state == "idle"
+    assert controller._demand_off_task is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["heat", "cool"])
+async def test_turning_zone_off_during_pwm_gap_cancels_its_demand_hold(fake_hass, mode):
+    controller = HeatPumpController(
+        fake_hass, _config(demand_off_delay_minutes=4, heat_pump_mode="sensor.mode")
+    )
+    thermostat = _create_thermostat(fake_hass, controller)
+    fake_hass.states.set("sensor.mode", mode)
+    fake_hass.states.set("sensor.outside", "10")
+    fake_hass.states.set("sensor.living", "19" if mode == "heat" else "24")
+    fake_hass.states.set("switch.zone_1", "off")
+    await thermostat._control_heating()
+    assert fake_hass.states.get("switch.zone_1").state == "on"
+    await thermostat._set_circuits_state(False)
+    assert controller._pump_state == mode
+
+    await thermostat.async_turn_off()
+
+    assert controller._pump_state == "idle"
+    assert controller._demand_off_task is None
+
+
+@pytest.mark.asyncio
+async def test_disabled_zone_closes_a_reopened_circuit_without_demand_hold(fake_hass):
+    controller = HeatPumpController(fake_hass, _config(demand_off_delay_minutes=4))
+    thermostat = _create_thermostat(fake_hass, controller)
+    fake_hass.states.set("sensor.outside", "10")
+    fake_hass.states.set("sensor.living", "19")
+    fake_hass.states.set("switch.zone_1", "off")
+    await thermostat.async_turn_off()
+    fake_hass.states.set("switch.zone_1", "on")
+    controller.update_zone_status("living_room", target=21, current=19, active=True)
+    await controller.async_update_heat_pump_state()
+
+    await thermostat._control_heating()
+
+    assert fake_hass.states.get("switch.zone_1").state == "off"
+    assert controller._pump_state == "idle"
+    assert controller._demand_off_task is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["heat", "cool"])
+@pytest.mark.parametrize("staggered", [True, False])
+@pytest.mark.parametrize("on_minutes,reopens", [(8, False), (27, False), (27, True)])
+async def test_grouped_pwm_bridges_short_gaps_but_releases_long_gaps(
+    fake_hass, monkeypatch, mode, staggered, on_minutes, reopens
+):
+    clock = SimpleNamespace(now=datetime(2026, 11, 13, 12, 27, tzinfo=timezone.utc))
+    monkeypatch.setattr(
+        heat_pump_module, "datetime", SimpleNamespace(now=lambda _tz: clock.now)
+    )
+    controller = HeatPumpController(fake_hass, _config(
+        demand_off_delay_minutes=4, pwm_staggering=staggered,
+        heat_pump_mode="sensor.mode",
+    ))
+    zone = _create_thermostat(fake_hass, controller, control_mode="pwm")
+    zone.async_schedule_control = Mock()
+    controller.register_thermostat(zone)
+    zone._pwm_cycle_time_minutes = 30
+    zone._pwm_cycle_start = clock.now - timedelta(minutes=on_minutes)
+    zone._pwm_on_time = timedelta(minutes=on_minutes)
+    zone._pwm_duty_cycle = on_minutes / 30 * 100
+    fake_hass.states.set("sensor.mode", mode)
+    fake_hass.states.set("sensor.outside", "10")
+    fake_hass.states.set("sensor.living", "19" if mode == "heat" else "24")
+    fake_hass.states.set("switch.zone_1", "on")
+    controller.update_zone_status(
+        "living_room", target=21, current=19 if mode == "heat" else 24, active=True
+    )
+    await controller.async_update_heat_pump_state()
+    fake_hass.states.set("switch.zone_1", "off")
+    await controller.async_update_heat_pump_state()
+
+    if staggered or on_minutes == 27:
+        assert controller._pump_state == mode
+        assert controller._demand_off_task is not None
+        if reopens:
+            task = controller._demand_off_task
+            clock.now += timedelta(minutes=3)
+            zone._pwm_cycle_start = clock.now
+            await controller.async_update_heat_pump_state()
+            assert controller._pump_state == mode
+            fake_hass.states.set("switch.zone_1", "on")
+            await controller.async_update_heat_pump_state()
+            await asyncio.sleep(0)
+            assert task.cancelled()
+            assert controller._demand_off_task is None
+            assert controller._pump_state == mode
+            await controller.async_shutdown()
+            return
+        clock.now += timedelta(minutes=4)
+        await controller.async_update_heat_pump_state()
+        await asyncio.sleep(0)
+    assert controller._pump_state == "idle"
+    assert controller._demand_off_task is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["heat", "cool"])
+@pytest.mark.parametrize("reason", ["manual_off", "comfort_limit", "no_pulse"])
+async def test_grouped_pwm_does_not_hold_for_a_suppressed_future_pulse(
+    fake_hass, monkeypatch, mode, reason
+):
+    now = datetime(2026, 11, 13, 12, 27, tzinfo=timezone.utc)
+    monkeypatch.setattr(heat_pump_module, "datetime", SimpleNamespace(now=lambda _tz: now))
+    controller = HeatPumpController(fake_hass, _config(
+        demand_off_delay_minutes=4, pwm_staggering=False, heat_pump_mode="sensor.mode",
+    ))
+    zone = _create_thermostat(fake_hass, controller, control_mode="pwm")
+    controller.register_thermostat(zone)
+    zone._pwm_cycle_time_minutes = 30
+    zone._pwm_cycle_start = now - timedelta(minutes=27)
+    zone._pwm_on_time = timedelta(minutes=27)
+    if reason == "manual_off":
+        zone._manual_mode = HVACMode.OFF
+    elif reason == "comfort_limit":
+        zone._pwm_comfort_limited = True
+    else:
+        zone._pwm_on_time = timedelta()
+    fake_hass.states.set("sensor.mode", mode)
+    fake_hass.states.set("sensor.outside", "10")
+    fake_hass.states.set("switch.zone_1", "on")
+    controller.update_zone_status("living_room", target=21, current=19, active=True)
+    await controller.async_update_heat_pump_state()
+    fake_hass.states.set("switch.zone_1", "off")
+
+    await controller.async_update_heat_pump_state()
+
+    assert controller._pump_state == "idle"
+    assert controller._demand_off_task is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["heat", "cool"])
+async def test_grouping_without_pwm_preserves_the_regular_demand_hold(fake_hass, mode):
+    controller = HeatPumpController(fake_hass, _config(
+        demand_off_delay_minutes=4, pwm_staggering=False, heat_pump_mode="sensor.mode",
+    ))
+    zone = _create_thermostat(fake_hass, controller)
+    controller.register_thermostat(zone)
+    fake_hass.states.set("sensor.mode", mode)
+    fake_hass.states.set("sensor.outside", "10")
+    fake_hass.states.set("switch.zone_1", "on")
+    controller.update_zone_status("living_room", target=21, current=19, active=True)
+    await controller.async_update_heat_pump_state()
+    fake_hass.states.set("switch.zone_1", "off")
+
+    await controller.async_update_heat_pump_state()
+
+    assert controller._pump_state == mode
+    assert controller._demand_off_task is not None
+    await controller.async_shutdown()
+
+
 def test_name_helpers_cover_slugify_and_prettify():
     assert ThermozonaThermostat._prettify("living_room-main") == "Living room main"
     assert ThermozonaThermostat._slugify("Living Room Main!") == "living_room_main"
@@ -1134,6 +1340,95 @@ def test_pwm_freezes_saturated_integral_but_allows_unwinding(fake_hass, mode, co
     assert zone._pwm_integral == 40
     assert zone._calculate_pwm_duty(warm, mode, now + timedelta(minutes=30)) < 100
     assert zone._pwm_integral < 40
+
+
+@pytest.mark.parametrize("mode,current", [(HVACMode.HEAT, 18.6), (HVACMode.COOL, 20.4)])
+@pytest.mark.parametrize("step_minutes", [1, 30, 120])
+def test_pwm_integral_reaches_upper_boundary_without_stalling(mode, current, step_minutes):
+    """A persistent deficit must reach full demand even with long PWM steps."""
+    from custom_components.thermozona.pro.pwm import calculate_pwm_duty
+
+    now = datetime(2026, 11, 16, 12, tzinfo=timezone.utc)
+    integral = 63.5013
+    for _ in range(120 // step_minutes):
+        previous = now
+        now += timedelta(minutes=step_minutes)
+        duty, integral, last_update = calculate_pwm_duty(
+            target_temperature=19.5, current_temp=current, effective_mode=mode,
+            now=now, last_control_time=previous, pwm_integral=integral,
+            pwm_kp=20, pwm_ki=1, thermal_factor=.75,
+        )
+        assert 0 <= duty <= 100
+        assert integral <= 82 + 1e-9
+        assert last_update == now
+
+    assert duty == pytest.approx(100)
+    assert integral == pytest.approx(82)
+    duty, held_integral, _ = calculate_pwm_duty(
+        target_temperature=19.5, current_temp=current, effective_mode=mode,
+        now=now + timedelta(minutes=120), last_control_time=now,
+        pwm_integral=integral, pwm_kp=20, pwm_ki=1, thermal_factor=.75,
+    )
+    assert duty == pytest.approx(100)
+    assert held_integral == pytest.approx(integral)
+
+
+@pytest.mark.parametrize("mode,current", [(HVACMode.HEAT, 19.6), (HVACMode.COOL, 19.4)])
+@pytest.mark.parametrize("step_minutes", [1, 30, 120])
+def test_pwm_integral_reaches_lower_boundary_without_stalling(mode, current, step_minutes):
+    """A satisfied room must be able to shed its remaining positive demand."""
+    from custom_components.thermozona.pro.pwm import calculate_pwm_duty
+
+    now = datetime(2026, 11, 16, 12, tzinfo=timezone.utc)
+    integral = 10
+    for _ in range(120 // step_minutes):
+        previous = now
+        now += timedelta(minutes=step_minutes)
+        duty, integral, _ = calculate_pwm_duty(
+            target_temperature=19.5, current_temp=current, effective_mode=mode,
+            now=now, last_control_time=previous, pwm_integral=integral,
+            pwm_kp=20, pwm_ki=1,
+        )
+        assert 0 <= duty <= 100
+
+    assert duty == pytest.approx(0)
+    assert integral == pytest.approx(2)
+    duty, held_integral, _ = calculate_pwm_duty(
+        target_temperature=19.5, current_temp=current, effective_mode=mode,
+        now=now + timedelta(minutes=120), last_control_time=now,
+        pwm_integral=integral, pwm_kp=20, pwm_ki=1,
+    )
+    assert duty == pytest.approx(0)
+    assert held_integral == pytest.approx(integral)
+
+
+@pytest.mark.parametrize("mode,current", [(HVACMode.HEAT, 18.6), (HVACMode.COOL, 20.4)])
+def test_pwm_saturation_boundary_produces_full_cycle_and_can_unwind(fake_hass, mode, current):
+    """Restored demand crosses into a full pulse, then unwinds as the room recovers."""
+    controller = HeatPumpController(fake_hass, _config())
+    zone = _create_pwm_thermostat(fake_hass, controller)
+    zone._attr_target_temperature = 19.5
+    zone._pwm_cycle_time_minutes = 30
+    zone._pwm_kp = 20
+    zone._pwm_ki = 1
+    zone._pwm_integral = 63.5013
+    zone._pwm_integral_mode = mode
+    now = datetime(2026, 11, 16, 12, tzinfo=timezone.utc)
+    zone._last_control_time = now - timedelta(minutes=30)
+    zone._start_new_pwm_cycle(
+        current_temp=current, effective_mode=mode, now=now,
+        cycle_start=now, was_active=False,
+    )
+    assert zone._pwm_duty_cycle == pytest.approx(100)
+    assert zone._pwm_on_time == timedelta(minutes=30)
+    recovered = 19.6 if mode == HVACMode.HEAT else 19.4
+    zone._start_new_pwm_cycle(
+        current_temp=recovered, effective_mode=mode, now=now + timedelta(minutes=30),
+        cycle_start=now + timedelta(minutes=30), was_active=True,
+    )
+    assert zone._pwm_integral < 82
+    assert zone._pwm_duty_cycle < 100
+    assert zone._pwm_on_time <= timedelta(minutes=27)
 
 
 def _pwm_comfort_fixture(fake_hass, monkeypatch, mode):
@@ -1230,6 +1525,66 @@ async def test_pwm_large_target_change_releases_old_comfort_hold(fake_hass, monk
     await zone.async_set_temperature(**{ATTR_TEMPERATURE: 23})
     assert not zone._pwm_comfort_limited
     assert fake_hass.states.get("switch.zone_pwm").state == "on"
+    await controller.async_shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,current", [(HVACMode.HEAT, 19), (HVACMode.COOL, 21)])
+async def test_pwm_actual_off_interval_survives_late_cycle_callback(
+    fake_hass, monkeypatch, mode, current
+):
+    controller, zone, clock = _pwm_comfort_fixture(fake_hass, monkeypatch, mode)
+    zone._pwm_cycle_time_minutes = 30
+    zone._pwm_cycle_start = clock.now
+    zone._pwm_on_time = timedelta(minutes=27)
+    zone._pwm_duty_cycle = 90
+    fake_hass.states.set("switch.zone_pwm", "on")
+    clock.now += timedelta(minutes=27, seconds=40)
+    await zone._control_heating_pwm(current, mode)
+    assert fake_hass.states.get("switch.zone_pwm").state == "off"
+    clock.now += timedelta(minutes=2, seconds=20)
+    await zone._control_heating_pwm(current, mode)
+    assert fake_hass.states.get("switch.zone_pwm").state == "off"
+    assert zone.next_pwm_demand_start(clock.now) == clock.now + timedelta(seconds=40)
+    clock.now += timedelta(seconds=40)
+    await zone._control_heating_pwm(current, mode)
+    assert fake_hass.states.get("switch.zone_pwm").state == "on"
+    await controller.async_shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,current", [(HVACMode.HEAT, 19), (HVACMode.COOL, 21)])
+async def test_pwm_uses_relay_off_readback_after_restart(fake_hass, monkeypatch, mode, current):
+    controller, zone, clock = _pwm_comfort_fixture(fake_hass, monkeypatch, mode)
+    zone._pwm_cycle_start = clock.now
+    zone._pwm_on_time = timedelta(minutes=10)
+    zone._pwm_duty_cycle = 50
+    fake_hass.states.set("switch.zone_pwm", "off")
+    fake_hass.states.get("switch.zone_pwm").last_changed = clock.now - timedelta(minutes=2)
+    await zone._control_heating_pwm(current, mode)
+    assert fake_hass.states.get("switch.zone_pwm").state == "off"
+    clock.now += timedelta(minutes=1)
+    await zone._control_heating_pwm(current, mode)
+    assert fake_hass.states.get("switch.zone_pwm").state == "on"
+    await controller.async_shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,current", [(HVACMode.HEAT, 19), (HVACMode.COOL, 21)])
+@pytest.mark.parametrize("already_on", [False, True])
+async def test_pwm_late_evaluation_does_not_create_fragment_pulse(
+    fake_hass, monkeypatch, mode, current, already_on
+):
+    controller, zone, clock = _pwm_comfort_fixture(fake_hass, monkeypatch, mode)
+    zone._pwm_cycle_start = clock.now
+    zone._pwm_on_time = timedelta(minutes=10)
+    zone._pwm_duty_cycle = 50
+    fake_hass.states.set("switch.zone_pwm", "on" if already_on else "off")
+    clock.now += timedelta(minutes=8, seconds=30)
+    await zone._control_heating_pwm(current, mode)
+    assert fake_hass.states.get("switch.zone_pwm").state == ("on" if already_on else "off")
+    if not already_on:
+        assert zone.next_pwm_demand_start(clock.now) == zone._pwm_cycle_start + timedelta(minutes=15)
     await controller.async_shutdown()
 
 
@@ -1683,6 +2038,85 @@ async def test_missing_dewpoint_blocks_command_until_floor_is_closed(fake_hass):
 )
 def test_air_coil_water_interlock_hysteresis(requested, measured, previous, expected):
     assert air_coil_heating_suppressed(requested, measured, previous) is expected
+
+
+@pytest.mark.parametrize(
+    ("requested", "measured", "previous", "expected"),
+    [(32, 32, True, False), (35, 37.5, False, False),
+     (40, 32, False, True), (32, 40, False, True),
+     (32, 39, True, True), (38, 38, True, False),
+     (32, 50, False, True), (None, 32, False, True),
+     (32, float("nan"), False, True)],
+)
+def test_air_coil_configured_water_limit(requested, measured, previous, expected):
+    assert air_coil_heating_suppressed(
+        requested, measured, previous, max_water_c=40
+    ) is expected
+
+
+@pytest.mark.parametrize("limit", [19, 61, float("nan"), float("inf")])
+def test_air_coil_water_limit_rejects_invalid_configuration(limit):
+    config = _config()
+    config["zones"]["living_room"]["air_coil_heating_max_water_c"] = limit
+    with pytest.raises(vol.Invalid):
+        thermozona.CONFIG_SCHEMA({"thermozona": config})
+
+
+@pytest.mark.asyncio
+async def test_air_coil_warm_water_configuration_restores_heating(fake_hass):
+    from custom_components.thermozona import climate
+    from custom_components.thermozona.hot_water import HotWaterManager
+
+    config = _config(heat_pump_mode="sensor.mode")
+    config["zones"]["living_room"].update(
+        zone_type="air_coil", air_coil_heating_max_water_c=40,
+    )
+    config = thermozona.CONFIG_SCHEMA({"thermozona": config})["thermozona"]
+    controller = HeatPumpController(fake_hass, config)
+    controller.hot_water = HotWaterManager(
+        fake_hass, {
+            "active_sensors": ["binary_sensor.dhw"],
+            "demand_entity": "input_boolean.dhw",
+        }
+    )
+    fake_hass.data["thermozona"] = {
+        "entry-1": config, "controllers": {"entry-1": controller},
+    }
+    entities = []
+    await climate.async_setup_entry(
+        fake_hass, SimpleNamespace(entry_id="entry-1"), entities.extend
+    )
+    thermostat = entities[0]
+    fake_hass.states.set("sensor.mode", "heat")
+    fake_hass.states.set("sensor.outside", "-2")
+    fake_hass.states.set("sensor.living", "19.5")
+    fake_hass.states.set("sensor.thermozona_flow_temperature", "32")
+    fake_hass.states.set("sensor.heatpump_heating_out", "32")
+    fake_hass.states.set("switch.zone_1", "off")
+    fake_hass.states.set("binary_sensor.dhw", "off")
+    fake_hass.states.set("input_boolean.dhw", "off")
+    await thermostat.async_set_temperature(**{ATTR_TEMPERATURE: 24.5})
+    assert fake_hass.states.get("switch.zone_1").state == "on"
+    assert thermostat.extra_state_attributes["air_coil_heating_max_water_c"] == 40
+
+    # Native hot-water priority and residual hot water still close the coil.
+    fake_hass.states.set("binary_sensor.dhw", "on")
+    await thermostat._control_heating()
+    assert fake_hass.states.get("switch.zone_1").state == "off"
+    fake_hass.states.set("binary_sensor.dhw", "off")
+    for water, expected in [(50, "off"), (39, "off"), (38, "on")]:
+        fake_hass.states.set("sensor.heatpump_heating_out", str(water))
+        await thermostat._control_heating()
+        assert fake_hass.states.get("switch.zone_1").state == expected
+
+    await thermostat.async_set_hvac_mode(HVACMode.OFF)
+    assert fake_hass.states.get("switch.zone_1").state == "off"
+    fake_hass.states.set("sensor.mode", "cool")
+    fake_hass.states.set("sensor.living", "26")
+    fake_hass.states.set("sensor.heatpump_heating_out", "45")
+    await thermostat.async_set_hvac_mode(HVACMode.AUTO)
+    assert fake_hass.states.get("switch.zone_1").state == "on"
+    assert thermostat._attr_hvac_action == HVACAction.COOLING
 
 
 @pytest.mark.asyncio
@@ -2436,7 +2870,9 @@ async def test_absence_schedule_lowers_office_target_and_prevents_price_charging
     thermostat._pwm_integral = 100
     await thermostat._control_heating()
     assert thermostat._attr_target_temperature == 20
-    assert thermostat.target_temperature == 19
+    assert thermostat.target_temperature == 20
+    assert thermostat.scheduled_target_temperature == 19
+    assert thermostat.extra_state_attributes["scheduled_target_temperature"] == 19
     assert thermostat.effective_target_temperature == 19
     assert thermostat.price_charging_boost == 0
     assert fake_hass.states.get("switch.zone_1").state == "off"
@@ -2479,16 +2915,65 @@ async def test_heating_setback_does_not_create_automatic_cooling_demand(fake_has
 
 
 @pytest.mark.asyncio
-async def test_adjusting_a_scheduled_target_preserves_one_degree_offset(fake_hass):
+@pytest.mark.parametrize("setback", [0.5, 1.0])
+@pytest.mark.parametrize("initial_schedule", ["on", "off"])
+async def test_editing_base_is_independent_of_schedule(fake_hass, setback, initial_schedule):
     controller = HeatPumpController(fake_hass, _config(heat_pump_mode="sensor.mode"))
     fake_hass.states.set("sensor.mode", "heat")
+    fake_hass.states.set("schedule.work", initial_schedule)
+    fake_hass.states.set("sensor.living", "20")
+    thermostat = _create_thermostat(fake_hass, controller,
+        setback_schedule="schedule.work", setback_c=setback)
+    for schedule in [initial_schedule, "off", "on", "off"]:
+        fake_hass.states.set("schedule.work", schedule)
+        await thermostat.async_set_temperature(temperature=20.5)
+        assert thermostat.target_temperature == 20.5
+        assert thermostat.extra_state_attributes["comfort_temperature"] == 20.5
+        adjusted = 20.5 - setback if schedule == "on" else 20.5
+        assert thermostat.scheduled_target_temperature == adjusted
+        assert thermostat.effective_target_temperature == adjusted
+    await controller.async_shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,manual", [
+    ("heat", HVACMode.OFF), ("cool", HVACMode.AUTO), ("off", HVACMode.AUTO),
+])
+async def test_editing_base_in_cooling_or_off_preserves_setting(fake_hass, mode, manual):
+    controller = HeatPumpController(fake_hass, _config(heat_pump_mode="sensor.mode"))
+    fake_hass.states.set("sensor.mode", mode)
     fake_hass.states.set("schedule.work", "on")
     fake_hass.states.set("sensor.living", "20")
-    thermostat = _create_thermostat(fake_hass, controller, setback_schedule="schedule.work")
-    await thermostat.async_set_temperature(temperature=19.5)
-    assert thermostat.target_temperature == 19.5
-    fake_hass.states.set("schedule.work", "off")
+    thermostat = _create_thermostat(fake_hass, controller,
+        setback_schedule="schedule.work", setback_c=0.5)
+    thermostat._manual_mode = manual
+    await thermostat.async_set_temperature(temperature=21)
+    assert thermostat.target_temperature == 21
+    assert thermostat.extra_state_attributes["comfort_temperature"] == 21
+    assert thermostat._manual_mode == manual
+    if mode == "cool" or manual == HVACMode.OFF:
+        assert thermostat.effective_target_temperature == 21
+    await controller.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_editing_base_during_price_boost_keeps_boost_separate(fake_hass):
+    controller = HeatPumpController(fake_hass, _config(heat_pump_mode="sensor.mode"))
+    fake_hass.states.set("sensor.mode", "heat")
+    fake_hass.states.set("sensor.living", "20")
+    now = datetime.now(timezone.utc)
+    manager = controller.price_charging
+    manager.mode = "auto"
+    manager._slots = [PriceSlot(now-timedelta(hours=1), now+timedelta(hours=4), .1)]
+    manager.window = ChargeWindow(now-timedelta(minutes=1), now+timedelta(hours=3), .1, .4)
+    thermostat = _create_thermostat(fake_hass, controller, price_charging=True)
+    await thermostat.async_set_temperature(temperature=20.5)
     assert thermostat.target_temperature == 20.5
+    assert thermostat.scheduled_target_temperature == 20.5
+    assert thermostat.effective_target_temperature == 21
+    manager.mode = "off"
+    assert thermostat.target_temperature == 20.5
+    assert thermostat.effective_target_temperature == 20.5
     await controller.async_shutdown()
 
 
@@ -2718,7 +3203,12 @@ async def test_smart_hot_water_does_not_guess_usage_when_history_fails(fake_hass
 
 
 @pytest.mark.asyncio
-async def test_scheduled_comfort_restores_from_saved_baseline_and_tracks_schedule(fake_hass, monkeypatch):
+@pytest.mark.parametrize("saved", [
+    {"temperature": 19, "comfort_temperature": 20},
+    {"temperature": 20, "comfort_temperature": 20},
+    {"temperature": 20},
+])
+async def test_scheduled_comfort_restores_from_saved_baseline_and_tracks_schedule(fake_hass, monkeypatch, saved):
     from custom_components.thermozona import thermostat as module
     controller = HeatPumpController(fake_hass, _config(heat_pump_mode="sensor.mode"))
     fake_hass.states.set("sensor.mode", "heat")
@@ -2726,12 +3216,14 @@ async def test_scheduled_comfort_restores_from_saved_baseline_and_tracks_schedul
     fake_hass.states.set("sensor.living", "20")
     thermostat = _create_thermostat(fake_hass, controller, setback_schedule="schedule.work")
     thermostat.async_get_last_state = AsyncMock(return_value=SimpleNamespace(
-        state="auto", attributes={"temperature": 19, "comfort_temperature": 20}))
+        state="auto", attributes=saved))
     remover = Mock()
     tracker = Mock(return_value=remover)
     monkeypatch.setattr(module, "async_track_state_change_event", tracker)
     await thermostat.async_added_to_hass()
-    assert thermostat.target_temperature == 19
+    assert thermostat.target_temperature == 20
+    assert thermostat.scheduled_target_temperature == 19
+    assert thermostat.effective_target_temperature == 19
     assert thermostat._attr_target_temperature == 20
     assert any(call.args[1] == ["sensor.living", "schedule.work"] for call in tracker.call_args_list)
     await controller.async_shutdown()
@@ -2762,6 +3254,12 @@ async def test_recovery_restores_normal_comfort_early_without_price_boost(fake_h
     fake_hass.states.get("schedule.work").attributes = {"next_event": now+timedelta(hours=2)}
     thermostat = _create_thermostat(fake_hass, controller, setback_schedule="schedule.work",
         price_charging=True, schedule_recovery={"enabled": True})
+    original_call = fake_hass.services.async_call
+    fake_hass.services.async_call = AsyncMock(return_value={
+        "schedule.work": {"monday": [{"from": "08:00", "to": "17:00"}]},
+    })
+    await thermostat._async_refresh_recovery_schedule()
+    fake_hass.services.async_call = original_call
     thermostat._recovery.profile = HeatingRate(.4, 10, 3)
     assert thermostat.recovery_plan.active
     assert thermostat.target_temperature == 20
@@ -2773,6 +3271,74 @@ async def test_recovery_restores_normal_comfort_early_without_price_boost(fake_h
     await thermostat._control_heating()
     assert fake_hass.states.get("switch.zone_1").state == "off"
     assert thermostat.extra_state_attributes["recovery_waiting_for_boiler"]
+    await controller.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_recovery_uses_actual_absence_end_and_refreshes_changes(fake_hass, monkeypatch):
+    from custom_components.thermozona import thermostat as module
+    from zoneinfo import ZoneInfo
+    zone = ZoneInfo("Europe/Amsterdam")
+    now = datetime(2026, 11, 22, 23, tzinfo=zone).astimezone(timezone.utc)
+    monkeypatch.setattr(module, "datetime", SimpleNamespace(now=lambda _tz: now))
+    fake_hass.config = SimpleNamespace(time_zone="Europe/Amsterdam")
+    controller = HeatPumpController(fake_hass, _config(heat_pump_mode="sensor.mode"))
+    fake_hass.states.set("sensor.mode", "heat")
+    fake_hass.states.set("sensor.living", "19")
+    fake_hass.states.set("schedule.work", "on")
+    state = fake_hass.states.get("schedule.work")
+    state.last_updated = now
+    state.attributes = {"next_event": now + timedelta(hours=1)}
+    thermostat = _create_thermostat(fake_hass, controller, setback_schedule="schedule.work",
+        schedule_recovery={"enabled": True})
+    fake_hass.services.async_call = AsyncMock(return_value={
+        "schedule.work": {day: [{"from": "00:00", "to": "24:00"}]
+                          for day in ("friday", "saturday", "sunday", "monday")},
+    })
+    await thermostat._async_refresh_recovery_schedule()
+    assert not thermostat.recovery_plan.active
+    assert thermostat.scheduled_target_temperature == 19
+    assert thermostat.recovery_plan.ready_at == now + timedelta(hours=25)
+    await thermostat._async_refresh_recovery_schedule()
+    assert fake_hass.services.async_call.await_count == 1
+    state.last_updated += timedelta(seconds=1)
+    fake_hass.services.async_call.return_value = {
+        "schedule.work": {"sunday": [{"from": "00:00", "to": "24:00"}]},
+    }
+    await thermostat._async_refresh_recovery_schedule()
+    assert thermostat.recovery_plan.active
+    assert thermostat.scheduled_target_temperature == 20
+    assert thermostat._attr_target_temperature == 20
+    await controller.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_recovery_schedule_failure_does_not_trust_midnight(fake_hass, monkeypatch):
+    from custom_components.thermozona import thermostat as module
+    now = datetime(2026, 11, 22, 23, tzinfo=timezone.utc)
+    monkeypatch.setattr(module, "datetime", SimpleNamespace(now=lambda _tz: now))
+    controller = HeatPumpController(fake_hass, _config(heat_pump_mode="sensor.mode"))
+    fake_hass.states.set("sensor.mode", "heat")
+    fake_hass.states.set("sensor.living", "19")
+    fake_hass.states.set("schedule.work", "on")
+    fake_hass.states.get("schedule.work").attributes = {"next_event": now + timedelta(hours=1)}
+    thermostat = _create_thermostat(fake_hass, controller, setback_schedule="schedule.work",
+        schedule_recovery={"enabled": True})
+    fake_hass.services.async_call = AsyncMock(side_effect=TimeoutError)
+    await thermostat._async_refresh_recovery_schedule()
+    assert thermostat._recovery_schedule_error == "schedule_unavailable"
+    assert not thermostat.recovery_plan.active
+    assert thermostat.scheduled_target_temperature == 19
+    now += timedelta(minutes=1)
+    fake_hass.services.async_call.side_effect = None
+    fake_hass.services.async_call.return_value = {
+        "schedule.work": {"sunday": [{"from": "00:00", "to": "24:00"}]},
+    }
+    await thermostat._async_refresh_recovery_schedule()
+    assert thermostat._recovery_schedule_error is None
+    assert thermostat.recovery_plan.active
+    fake_hass.states.set("schedule.work", "off")
+    assert thermostat.scheduled_target_temperature == 20
     await controller.async_shutdown()
 
 

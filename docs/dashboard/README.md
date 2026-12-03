@@ -1,5 +1,38 @@
 # Compact Thermozona dashboard card
 
+`thermozona-room-card.js` provides room controls with an editable
+**Basistemperatuur** and a separate read-only **Doel nu**. The latter includes
+the current schedule reduction or price-charging boost. The measured room
+temperature is labelled **Gemeten**. Selecting the room name opens Home
+Assistant's normal entity dialog, including its on/off controls.
+
+Each room also shows its reported activity: **Verwarmen** with an orange flame,
+**Koelen** with a blue snowflake, **In rust**, or **Uit**. This follows the room's
+`hvac_action`, including idle phases between PWM pulses, rather than the selected
+heat-pump mode or temperature deficit. Missing activity shows **Status onbekend**;
+an unavailable room shows **Niet beschikbaar**. Room activity does not indicate
+whether the shared compressor is running.
+
+Copy this file to `/config/www/thermozona-room-card.js` and add
+`/local/thermozona-room-card.js` as a JavaScript module resource. The card
+requires Thermozona 1.5.0 or later so temperature edits set the saved comfort
+temperature.
+
+```yaml
+type: custom:thermozona-room-card
+entity: climate.thermozona_verdieping_1_badkamer
+name: Badkamer
+icon: mdi:shower
+grid_options:
+  columns: 6
+  rows: 4
+```
+
+For example, a base of 19.5°C and an active 0.5°C setback display separately as
+19.5°C and 19.0°C. Raising the base to 20°C makes the adjusted target 19.5°C; after
+the setback ends, the adjusted target returns to 20°C. Edits while a room is off
+do not turn it on. No additional card dependencies are needed.
+
 `thermozona-control-card.js` provides one compact Lovelace card with heating mode
 buttons, automatic house/boiler charging switches, local-time charging windows,
 and actionable sensor warnings. It uses browser APIs and Home Assistant elements,
@@ -56,4 +89,4 @@ control and native hot-water production remain governed by their existing
 settings. Preview/monitor selections remain available through the standard
 Home Assistant select entities, for example on the Detail view.
 
-Run card regression checks with `node --test tests/test_dashboard_card.cjs`.
+Run card regression checks with `node --test tests/test_dashboard_card.cjs tests/test_room_card.cjs`.

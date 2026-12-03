@@ -143,6 +143,8 @@ thermozona:
       # For an air-coil zone, use zone_type: air_coil and set its water sensors:
       # air_coil_requested_water_sensor: sensor.thermozona_flow_temperature
       # air_coil_measured_water_sensor: sensor.heat_pump_supply_temperature
+      # Heating-water cutoff; set only to a value suitable for the installed coil.
+      # air_coil_heating_max_water_c: 27.0  # Reopens at 25°C (cutoff minus 2°C).
 
     keuken:
       circuits:

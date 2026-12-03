@@ -192,7 +192,7 @@ thermozona:
 | `heat_pump_mode` | No | internal select entity | Optional external entity for heat/cool/auto/off mode. |
 | `pwm_staggering` | No | `true` | Spread PWM zones over their cycles. Set `false` and use the same cycle length to group zone demand into shared heating/cooling windows. |
 | `thermal_compensation` | No | disabled | Bounded measured-water/outdoor correction for heating PWM and scheduled recovery; configure the actual supply sensor explicitly. |
-| `demand_off_delay_minutes` | No | `5` | Hold shared demand after the final circuit closes, range `0` to `30`. Set `0` to release demand immediately; the heat pump retains its native pump run-on and protections. |
+| `demand_off_delay_minutes` | No | `5` | Maximum shared-demand hold after the final circuit closes, range `0` to `30`. Grouped PWM bridges only planned gaps within this delay. Set `0` to release demand immediately; native pump run-on and protections remain in force. |
 | `heating_base_offset` | No | `3.0` | Base degrees added above the warmest active target in heating. |
 | `cooling_base_offset` | No | `2.5` | Base degrees subtracted below the coolest active target in cooling. |
 | `flow_curve_offset` | No | `0.0` | Baseline offset applied to both heating and cooling flow calculations. |
@@ -226,6 +226,7 @@ thermozona:
 | `zone_type` | No | `floor` | `floor`, `wall`, or `air_coil`. |
 | `air_coil_requested_water_sensor` | No | `sensor.thermozona_flow_temperature` | Requested supply-water temperature entity in °C for the air-coil heating interlock. |
 | `air_coil_measured_water_sensor` | No | `sensor.heatpump_heating_out` | Measured supply-water temperature entity in °C for the air-coil heating interlock. |
+| `air_coil_heating_max_water_c` | No | `27.0` | Heating-water cutoff for this coil, range `20`–`60`°C. Reopens two degrees below the cutoff; select a limit suitable for the installed coil. |
 | `heating_min_flow_c` | No | none | Heating flow minimum requested while this zone is active and below target, range `15` to `35`°C. Changes are ramped. |
 | `floor_material` | No | none | `wood` adds 1°C to the default dew-point margin unless a zone margin is explicitly configured. |
 | `cooling_dewpoint_margin` | No | flow default | Zone-specific degrees above indoor dew point required during protected cooling, range `0` to `10`°C. |
@@ -381,7 +382,7 @@ Without a `thermal_model`, the planner compares electricity prices alone. The op
 
 ### Air-Coil Heating Interlock
 
-Air-coil heating closes when requested or measured water reaches 27°C, and reopens only once both values are at or below 25°C. Missing or invalid water readings also keep it closed.
+Air-coil heating closes when requested or measured water reaches `air_coil_heating_max_water_c`, and reopens only once both values are at least two degrees below it. The default remains 27°C (reopening at 25°C). A coil designed for warmer heating water can use an explicit higher cutoff, for example 40°C (reopening at 38°C). This limits coil participation; it does not raise the heat pump's maximum flow setting. Missing or invalid water readings keep the coil closed, and hot-water priority still takes precedence.
 
 Set `air_coil_requested_water_sensor` and `air_coil_measured_water_sensor` on each `air_coil` zone to match your installation. Both entities must report temperatures in °C. The defaults preserve existing configurations: `sensor.thermozona_flow_temperature` for requested water temperature and `sensor.heatpump_heating_out` for measured water temperature. An unavailable configured sensor keeps air-coil heating closed; the interlock does not apply during cooling.
 
@@ -397,6 +398,8 @@ PWM mode calculates a 0-100% duty cycle each cycle. It is useful for high therma
 
 The integral stops accumulating when it would push an already saturated command
 past 0% or 100%. This avoids building negative demand while a warm room is off.
+An update that crosses either limit retains the part needed to reach that limit,
+so long PWM cycles cannot get stuck short of full demand or zero demand.
 If heating takes the room above its effective target plus `hysteresis`, PWM closes
 the circuit immediately and clears accumulated heat demand. Cooling applies the
 same protection below target minus `hysteresis`. The circuit stays closed for
@@ -463,6 +466,19 @@ of sunlight entering each room. Diagnostics expose `pwm_solar_forecast_w_m2` and
 
 For a shared heat pump with small zone loads, staggered pulses can keep circulation active nearly continuously. Set `pwm_staggering: false` at the `thermozona` level and use a common `pwm_cycle_time` (for example, 30 minutes) to open demanding zones together. Each zone retains its own PI duty and on-time; grouping does not increase room targets or force satisfied zones open. `demand_off_delay_minutes: 0` also removes the additional demand hold after all circuits close. These options apply to both heating and cooling; existing mode, sensor, hot-water and dew-point interlocks still apply. They do not force a compressor minimum runtime or override native circulation settings. Check actual compressor cycles and room comfort after changing them.
 
+With grouped PWM, a positive demand delay bridges only a planned PWM gap that
+ends within that delay. Longer idle intervals release demand immediately,
+avoiding extra demand while the room valves are scheduled to remain closed.
+Already disabled zones do not cancel another zone's hold; new shutdowns and
+safety interlocks still take precedence. Staggered PWM and installations without
+PWM retain the ordinary delay after the final circuit closes.
+
+PWM also checks elapsed relay OFF time before reopening, so late callbacks cannot
+shorten the configured minimum pause at a cycle boundary. A new pulse is skipped
+when the remaining aligned window is shorter than the minimum on time. Shared
+demand bridging uses that earliest eligible start, rather than a nominal boundary.
+These checks concern electrical relay state, not measured physical valve position.
+
 Example:
 
 ```yaml
@@ -496,7 +512,20 @@ thermozona:
       setback_c: 1.0
 ```
 
-With a normal target of 20°C, an active schedule displays and controls 19°C. When the schedule ends it returns to 20°C. A manual temperature adjustment during setback adjusts the underlying comfort setting by the same amount. The comfort setting is retained over restarts. The schedule does not activate zones that are off or lower cooling targets. Missing schedule data retains normal comfort and suspends extra price charging in the affected zone.
+The thermostat always displays and edits the saved **base/comfort temperature**.
+With a base of 20°C and a 1°C setback, it still displays 20°C while the room
+controls to 19°C. Entering 21°C saves a 21°C base, giving a 20°C adjusted target
+during setback and 21°C afterward. The saved base is retained over restarts.
+The schedule does not activate zones that are off or lower cooling targets.
+Missing schedule data retains normal comfort and suspends extra price charging
+in the affected zone.
+
+`comfort_temperature` and the climate entity's editable `temperature` both expose
+the base. `scheduled_target_temperature` includes the schedule reduction;
+`effective_target_temperature` also includes any temporary price-charging boost.
+Automations needing the current adjusted target should read the latter attribute.
+The [room dashboard card](docs/dashboard/README.md) labels these separately as
+**Basistemperatuur** and **Doel nu**, with the active adjustment underneath.
 
 Each room can use its own UI Schedule helper. The optional
 [dashboard card](docs/dashboard/README.md) opens a room selector and weekly editor
@@ -539,6 +568,12 @@ Climate attributes expose `recovery_start`, `recovery_ready_at`,
 `recovery_active`, `recovery_capped`, `recovery_source`,
 `heating_rate_c_per_hour`, sample/day counts and `recovery_waiting_for_boiler`.
 An unavailable recorder leaves bounded fallback recovery available.
+For Home Assistant schedule helpers, recovery reads the weekly definition and
+merges adjacent absence blocks across midnight. It prepares for the actual end of
+absence, not an intermediate `next_event` at a day boundary. If that definition
+cannot be read, early recovery pauses (`recovery_schedule_error`); normal scheduled
+comfort still resumes when the helper turns off. Definitions refresh on state
+changes and at least every five minutes, with one-minute retries after an error.
 
 When thermal compensation is enabled, warming observations also retain the
 time-weighted supply, outdoor and room temperatures of the selected conservative
