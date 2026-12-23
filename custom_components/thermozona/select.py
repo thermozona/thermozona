@@ -29,8 +29,9 @@ async def async_setup_entry(
 
     entities: list[SelectEntity] = [
         ThermozonaZoneStrategySelect(config_entry.entry_id, controller),
-        ThermozonaPriceChargingSelect(config_entry.entry_id, controller),
     ]
+    if controller.price_charging.has_planner:
+        entities.append(ThermozonaPriceChargingSelect(config_entry.entry_id, controller))
 
     if entry_config.get(CONF_HEAT_PUMP_MODE):
         _LOGGER.debug(
@@ -165,7 +166,6 @@ class ThermozonaPriceChargingSelect(SelectEntity, RestoreEntity):
 
     _attr_has_entity_name = True
     _attr_name = "Price Charging"
-    _attr_options = ["off", "preview", "auto"]
     _attr_icon = "mdi:home-battery"
     _attr_should_poll = False
     _attr_entity_category = EntityCategory.CONFIG
@@ -176,7 +176,8 @@ class ThermozonaPriceChargingSelect(SelectEntity, RestoreEntity):
         self._attr_device_info = {
             "identifiers": {(DOMAIN, entry_id)}, "name": "Thermozona"
         }
-        self._attr_current_option = getattr(controller, self._manager_name).mode
+        self._attr_options = list(self.manager.available_modes)
+        self._attr_current_option = self.manager.mode
         self._unsubscribe = None
 
     async def async_added_to_hass(self) -> None:
@@ -184,8 +185,12 @@ class ThermozonaPriceChargingSelect(SelectEntity, RestoreEntity):
         await super().async_added_to_hass()
         manager = self.manager
         if (last_state := await self.async_get_last_state()) is not None:
-            if last_state.state in self._attr_options:
-                manager.mode = last_state.state
+            # Keep a choice that is unavailable now, so that it returns with Pro.
+            requested = (getattr(last_state, "attributes", None) or {}).get(
+                "requested_mode", last_state.state
+            )
+            if requested in manager.modes:
+                manager.requested_mode = requested
         self._unsubscribe = manager.subscribe(self._update_state)
         self._update_state()
 
@@ -195,6 +200,11 @@ class ThermozonaPriceChargingSelect(SelectEntity, RestoreEntity):
             self._unsubscribe()
             self._unsubscribe = None
         await super().async_will_remove_from_hass()
+
+    @property
+    def extra_state_attributes(self) -> dict[str, str]:
+        """Expose the stored choice, which can differ from the active mode."""
+        return {"requested_mode": self.manager.requested_mode}
 
     def _update_state(self) -> None:
         self._attr_current_option = self.manager.mode
@@ -211,5 +221,4 @@ class ThermozonaHotWaterSelect(ThermozonaPriceChargingSelect):
     _manager_name = "hot_water"
     _id_suffix = "hot_water_mode"
     _attr_name = "Hot Water"
-    _attr_options = ["off", "monitor", "auto"]
     _attr_icon = "mdi:water-boiler"

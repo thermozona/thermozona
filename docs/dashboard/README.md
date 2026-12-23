@@ -35,7 +35,7 @@ do not turn it on. No additional card dependencies are needed.
 
 `thermozona-control-card.js` provides one compact Lovelace card with heating mode
 buttons, automatic house/boiler charging switches, local-time charging windows,
-and actionable sensor warnings. It uses browser APIs and Home Assistant elements,
+and actionable sensor warnings. The charging switches appear with Thermozona Pro. It uses browser APIs and Home Assistant elements,
 with no additional HACS dependencies.
 
 **Kamers plannen** opens a weekly editor inside the card. Each climate entity
@@ -43,8 +43,8 @@ with a `setback_schedule` attribute appears in the room selector. Add the period
 when that room may be cooler, then select **Opslaan**. Multiple blocks per day
 are supported; split overnight periods at midnight. End time `00:00` means the
 end of that day. Empty days leave normal comfort active. A room that is off
-stays off. With `schedule_recovery.enabled`, Thermozona can resume normal
-comfort before the period ends, using its estimated warming time.
+stays off. With Thermozona Pro and `schedule_recovery.enabled`, normal comfort can
+resume before the period ends, using the estimated warming time.
 
 The editor reads and writes UI Schedule helpers through Home Assistant's native
 WebSocket API; administrator access is required. It preserves custom block data

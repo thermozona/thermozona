@@ -150,6 +150,8 @@ CONF_SETBACK_SCHEDULE = "setback_schedule"
 CONF_SETBACK_C = "setback_c"
 CONF_SCHEDULE_RECOVERY = "schedule_recovery"
 CONF_THERMAL_COMPENSATION = "thermal_compensation"
+CONF_PRO = "pro"
+CONF_PRO_LICENSE_KEY = "license_key"
 
 DEFAULT_CONTROL_MODE = CONTROL_MODE_BANG_BANG
 DEFAULT_PWM_CYCLE_TIME = 15
@@ -483,8 +485,11 @@ HOT_WATER_SCHEMA = vol.Schema({
     vol.Optional("mode", default="monitor"): vol.In(["off", "monitor", "auto"]),
 })
 
+PRO_SCHEMA = vol.Schema({vol.Optional(CONF_PRO_LICENSE_KEY): cv.string})
+
 CONFIG_SCHEMA = vol.Schema({
     DOMAIN: vol.Schema({
+        vol.Optional(CONF_PRO): PRO_SCHEMA,
         vol.Required(CONF_OUTSIDE_TEMP_SENSOR): cv.entity_id,
         vol.Optional(CONF_FLOW_TEMP_SENSOR): cv.entity_id,
         vol.Optional(CONF_HEAT_PUMP_MODE): cv.entity_id,
@@ -615,14 +620,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data[DOMAIN][entry.entry_id] = validated_config
 
     from .heat_pump import HeatPumpController
+    from .planning_loader import async_load_planning
 
+    planning = await async_load_planning(hass, validated_config)
     controllers = hass.data[DOMAIN].setdefault("controllers", {})
     controller = controllers.get(entry.entry_id)
     if controller is None:
-        controller = HeatPumpController(hass, validated_config)
+        controller = HeatPumpController(hass, validated_config, planning)
         controllers[entry.entry_id] = controller
     else:
-        controller.refresh_entry_config(validated_config)
+        controller.refresh_entry_config(validated_config, planning)
     controller.begin_platform_setup()
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)

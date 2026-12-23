@@ -5,7 +5,6 @@ import asyncio
 import logging
 import math
 import weakref
-from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, TYPE_CHECKING
 
@@ -37,7 +36,6 @@ from . import (
     CONF_PRICE_CHARGING,
     CONF_PWM_STAGGERING,
     CONF_HOT_WATER,
-    CONF_THERMAL_COMPENSATION,
     CONF_WEATHER_SLOPE_COOL,
     CONF_WEATHER_SLOPE_HEAT,
     CONF_WRITE_DEADBAND_C,
@@ -64,11 +62,10 @@ from . import (
     ZONE_TYPE_AIR_COIL,
 )
 from .helpers import resolve_circuits
-from .hot_water import HotWaterManager
-from .price_charging import PriceChargingManager
+from .hot_water import HotWaterPriority
+from .planning import Planning, PriceCharging, ThermalCompensation
 from .pro.flow_curve import FlowCurveRuntimeManager
 from .pro.flow_supervisor import ProFlowSupervisor
-from .thermal_conditions import ThermalCompensation, ThermalReference, compensation
 
 if TYPE_CHECKING:
     from .thermostat import ThermozonaThermostat
@@ -82,11 +79,19 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 
+# Upper limit of the documented boost_c range, whatever a planner returns.
+MAX_PRICE_BOOST = 2.0
+
 
 class HeatPumpController:
     """Coordinate state updates for the shared heat pump."""
 
-    def __init__(self, hass: HomeAssistant, entry_config: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry_config: dict[str, Any],
+        planning: Planning | None = None,
+    ) -> None:
         self._hass = hass
         self._entry_config = entry_config
         self._zone_status: dict[str, dict[str, Any]] = {}
@@ -136,10 +141,23 @@ class HeatPumpController:
             notify_thermostats=lambda: self._notify_thermostats(),
         )
         self._flow_supervisor = ProFlowSupervisor()
-        self.hot_water = (HotWaterManager(self._hass, entry_config[CONF_HOT_WATER], self._hot_water_changed)
-                          if CONF_HOT_WATER in entry_config else None)
-        self.price_charging = PriceChargingManager(
-            hass, entry_config.get(CONF_PRICE_CHARGING, {}), self._notify_thermostats
+        self.planning = planning or Planning()
+        self.hot_water: HotWaterPriority | None = None
+        self.price_charging: PriceCharging
+        self._create_planners()
+
+    def _create_planners(self) -> None:
+        """Create hot-water and house-charging managers from the active config."""
+        config = self._entry_config
+        self.hot_water = (
+            self.planning.create_hot_water(
+                self._hass, config[CONF_HOT_WATER], self._hot_water_changed
+            )
+            if CONF_HOT_WATER in config
+            else None
+        )
+        self.price_charging = self.planning.create_price_charging(
+            self._hass, config.get(CONF_PRICE_CHARGING, {}), self._notify_thermostats
         )
         self.price_charging.excluded_windows = lambda: (
             self.hot_water.reserved_windows() if self.hot_water is not None else []
@@ -180,7 +198,8 @@ class HeatPumpController:
             )
             if outside is None or outside > maximum:
                 return 0.0
-        return self.price_charging.boost
+        boost = float(self.price_charging.boost)
+        return max(0.0, min(MAX_PRICE_BOOST, boost)) if math.isfinite(boost) else 0.0
 
     def begin_platform_setup(self) -> None:
         """Hold control idle until mode and flow output platforms are ready."""
@@ -227,61 +246,29 @@ class HeatPumpController:
         return self._entry_config.get(CONF_FLOW, {})
 
     @property
-    def thermal_compensation_config(self) -> dict[str, Any]:
-        """Return the explicitly configured measured-water correction."""
-        return self._entry_config.get(CONF_THERMAL_COMPENSATION, {})
+    def hass(self) -> HomeAssistant:
+        """Return Home Assistant."""
+        return self._hass
+
+    @property
+    def outside_sensor(self) -> str | None:
+        """Return the configured outdoor temperature entity."""
+        return self._outside_temp_sensor()
+
+    @property
+    def effectively_cooling(self) -> bool:
+        """Return whether automatic mode last settled on cooling."""
+        return self._last_auto_effective_mode == HVACMode.COOL
 
     def thermal_compensation(
         self, *, room_c: float | None, target_c: float, now: datetime,
-        reference: ThermalReference | None = None,
-        solar_weight: float = 0.0,
+        reference: Any = None, solar_weight: float = 0.0,
     ) -> ThermalCompensation:
-        """Read fresh measured water and weather; never substitute the flow setpoint."""
-        config = self.thermal_compensation_config
-        if not config.get("enabled"):
-            return ThermalCompensation()
-        if self.space_heating_suspended:
-            return ThermalCompensation(reason="boiler_priority")
-        values = []
-        maximum_age = timedelta(minutes=config.get("max_sensor_age_minutes", 30))
-        for entity in (config.get("supply_sensor"), self._outside_temp_sensor()):
-            state = self._hass.states.get(entity) if entity else None
-            timestamp = getattr(state, "last_reported", None) or getattr(state, "last_updated", None)
-            if not isinstance(timestamp, datetime) or timestamp.tzinfo is None:
-                return ThermalCompensation(reason="missing_timestamp")
-            if not timedelta(minutes=-1) <= now - timestamp <= maximum_age:
-                return ThermalCompensation(reason="stale_conditions")
-            if getattr(state, "attributes", {}).get("unit_of_measurement", "°C") != "°C":
-                return ThermalCompensation(reason="invalid_units")
-            values.append(self._read_entity_float(entity))
-        solar = self._fresh_solar_forecast(now) if solar_weight > 0 else None
-        solar_equivalent = min(
-            1.0, (solar or 0) * config.get("solar_gain_per_w_m2", .002) * solar_weight
+        """Return the planner's correction of heating demand, if there is one."""
+        return self.planning.thermal_compensation(
+            self, room_c=room_c, target_c=target_c, now=now,
+            reference=reference, solar_weight=solar_weight,
         )
-        result = compensation(
-            supply_c=values[0], outside_c=values[1], room_c=room_c, target_c=target_c,
-            reference=reference or ThermalReference(
-                config.get("reference_supply_c", 25.0),
-                config.get("reference_outside_c", 10.0), target_c,
-            ),
-            solar_equivalent_c=solar_equivalent,
-        )
-        return replace(result, solar_w_m2=solar, solar_equivalent_c=(
-            solar_equivalent if result.reason == "active" else 0.0
-        ))
-
-    def _fresh_solar_forecast(self, now: datetime) -> float | None:
-        """Accept a bounded Celsius-independent irradiance forecast for up to three hours."""
-        entity = self.thermal_compensation_config.get("solar_forecast_sensor")
-        state = self._hass.states.get(entity) if entity else None
-        timestamp = getattr(state, "last_reported", None) or getattr(state, "last_updated", None)
-        if (not isinstance(timestamp, datetime) or timestamp.tzinfo is None
-                or not timedelta(minutes=-1) <= now - timestamp <= timedelta(hours=3)):
-            return None
-        if getattr(state, "attributes", {}).get("unit_of_measurement") not in {"W/m²", "W/m2"}:
-            return None
-        value = self._read_entity_float(entity)
-        return value if value is not None and 0 <= value <= 1500 else None
 
     def _outside_temp_sensor(self) -> str | None:
         return self._entry_config.get(CONF_OUTSIDE_TEMP_SENSOR)
@@ -1640,17 +1627,13 @@ class HeatPumpController:
         self._update_pump_status(False, None)
         self._mark_flow_command_inactive()
 
-    def refresh_entry_config(self, entry_config: dict[str, Any]) -> None:
+    def refresh_entry_config(
+        self, entry_config: dict[str, Any], planning: Planning | None = None
+    ) -> None:
         """Update internal reference to the config entry (for reload scenarios)."""
         self._entry_config = entry_config
-        self.hot_water = (HotWaterManager(self._hass, entry_config[CONF_HOT_WATER], self._hot_water_changed)
-                          if CONF_HOT_WATER in entry_config else None)
-        self.price_charging = PriceChargingManager(
-            self._hass, entry_config.get(CONF_PRICE_CHARGING, {}), self._notify_thermostats
-        )
-        self.price_charging.excluded_windows = lambda: (
-            self.hot_water.reserved_windows() if self.hot_water is not None else []
-        )
+        self.planning = planning or Planning()
+        self._create_planners()
         self._flow_supervisor.reset()
         self._last_flow_write_temp = None
         self._last_flow_write_time = None

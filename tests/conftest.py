@@ -85,6 +85,10 @@ class _SensorStateClass(str, Enum):
     MEASUREMENT = "measurement"
 
 
+class _IssueSeverity(str, Enum):
+    WARNING = "warning"
+
+
 class _ConfigFlow:
     async def async_set_unique_id(self, *_):
         return None
@@ -166,6 +170,7 @@ class FakeHass:
         self.services = FakeServices(self)
         self.data = {}
         self.config_entries = FakeConfigEntries()
+        self.issues: dict[tuple[str, str], dict] = {}
 
     def async_create_task(self, coro):
         return asyncio.create_task(coro)
@@ -242,11 +247,29 @@ def pytest_configure():
     sensor.SensorDeviceClass = _SensorDeviceClass
     sensor.SensorStateClass = _SensorStateClass
 
+    issue_registry = types.ModuleType("homeassistant.helpers.issue_registry")
+    issue_registry.IssueSeverity = _IssueSeverity
+    issue_registry.async_create_issue = (
+        lambda hass, domain, issue_id, **kwargs: hass.issues.update({(domain, issue_id): kwargs})
+    )
+    issue_registry.async_delete_issue = (
+        lambda hass, domain, issue_id: hass.issues.pop((domain, issue_id), None)
+    )
+
+    loader = types.ModuleType("homeassistant.loader")
+    loader.IntegrationNotFound = type("IntegrationNotFound", (Exception,), {})
+
+    async def async_get_integration(_hass, domain):
+        raise loader.IntegrationNotFound(domain)
+
+    loader.async_get_integration = async_get_integration
+
     data_entry_flow = types.ModuleType("homeassistant.data_entry_flow")
     data_entry_flow.FlowResult = dict
 
     helpers = types.ModuleType("homeassistant.helpers")
     helpers.config_validation = cv
+    helpers.issue_registry = issue_registry
 
     components = types.ModuleType("homeassistant.components")
 
@@ -264,6 +287,8 @@ def pytest_configure():
             "homeassistant.helpers.entity": entity,
             "homeassistant.helpers.restore_state": restore_state,
             "homeassistant.helpers.event": event,
+            "homeassistant.helpers.issue_registry": issue_registry,
+            "homeassistant.loader": loader,
             "homeassistant.components": components,
             "homeassistant.components.climate": climate,
             "homeassistant.components.number": number,

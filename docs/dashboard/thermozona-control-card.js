@@ -77,7 +77,11 @@ class ThermozonaControlCard extends HTMLElement {
     const select = boiler ? "select.thermozona_hot_water" : "select.thermozona_price_charging";
     const sensor = boiler ? "sensor.thermozona_hot_water" : "sensor.thermozona_price_charging";
     const attrs = this._attrs(sensor);
+    // Without Thermozona Pro there is no charging plan to show.
+    if (!this._hass?.states[select] || attrs.planning_available === false) return "";
     const mode = this._value(select);
+    const options = this._attrs(select).options;
+    const automatic = !Array.isArray(options) || options.includes("auto");
     const checked = mode === "auto";
     let detail;
     if (!this._available(select) || !this._available(sensor)) detail = "Gegevens ontbreken";
@@ -105,7 +109,7 @@ class ThermozonaControlCard extends HTMLElement {
         <div class="secondary">${this._escape(detail)}</div></div>
       <button class="switch ${checked ? "checked" : ""}" role="switch" aria-checked="${checked}"
         aria-label="${label} automatisch" data-action="toggle" data-entity="${select}"
-        ${this._pending || !this._available(select) ? "disabled" : ""}><span></span></button>
+        ${this._pending || !automatic || !this._available(select) ? "disabled" : ""}><span></span></button>
     </div>`;
   }
   _workSchedule() {
@@ -273,7 +277,7 @@ class ThermozonaControlCard extends HTMLElement {
       button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--primary-color,#03a9f4);outline-offset:2px}
     </style><ha-card>
       <div class="heading"><h2>Ruimteplanning</h2>${this._config?.view === "planner" ? "" : `<button class="close" data-action="planner-close" ${this._plannerSaving ? "disabled" : ""}>${this._plannerDirty ? "Annuleren" : "Sluiten"}</button>`}</div>
-      <p class="intro">Kies de uren waarop een kamer ${this._number(attrs.setback_c ?? 1)} °C koeler mag zijn. Thermozona plant de normale temperatuur voor het einde van zo’n periode.</p>
+      <p class="intro">Kies de uren waarop een kamer ${this._number(attrs.setback_c ?? 1)} °C koeler mag zijn. ${attrs.recovery_enabled ? "Thermozona plant de normale temperatuur voor het einde van zo’n periode." : "Na afloop geldt weer de normale temperatuur."}</p>
       <label>Kamer<select data-planner-room ${disabled ? "disabled" : ""}>${rooms.map((s) => `<option value="${s.entity_id}" ${s.entity_id === this._plannerRoom ? "selected" : ""}>${this._escape((s.attributes.friendly_name || s.entity_id).replace(/^Thermozona\s+/i, ""))}</option>`).join("")}</select></label>
       ${this._value(this._plannerRoom) === "off" ? '<p class="hint">Deze kamer staat uit. Het schema zet de kamer niet aan.</p>' : ""}
       ${attrs.recovery_enabled ? '<p class="hint">Thermozona begint zo nodig eerder met opwarmen. De voorlooptijd leert mee met deze kamer.</p>' : ""}
@@ -323,6 +327,8 @@ class ThermozonaControlCard extends HTMLElement {
     const activeFlow = this._attrs("sensor.thermozona_flow_temperature").command_active === true;
     const flow = boiler ? "Vloerverwarming wacht" : activeFlow ?
       `${this._number(this._value("sensor.thermozona_flow_temperature"))} °C aanvoer` : "Geen actieve aanvoervraag";
+    const charges = this._row("house", "Huis laden", "mdi:home-thermometer-outline") +
+      this._row("boiler", "Boiler laden", "mdi:water-boiler");
     const modes = [["off", "Uit"], ["auto", "Auto"], ["heat", "Verwarmen"], ["cool", "Koelen"]];
     this.shadowRoot.innerHTML = `<style>
       :host{display:block;color:var(--primary-text-color);font-family:var(--primary-font-family,Roboto,sans-serif)}
@@ -361,7 +367,7 @@ class ThermozonaControlCard extends HTMLElement {
       <div class="modes" role="group" aria-label="Warmtepompmodus">${modes.map(([value, label]) =>
         `<button class="mode ${mode === value ? "selected" : ""}" aria-pressed="${mode === value}" data-action="mode" data-option="${value}" ${this._pending || !this._available("select.thermozona_heat_pump_mode") ? "disabled" : ""}>${label}</button>`
       ).join("")}</div>
-      <div class="charges">${this._row("house", "Huis laden", "mdi:home-thermometer-outline")}${this._row("boiler", "Boiler laden", "mdi:water-boiler")}</div>
+      ${charges ? `<div class="charges">${charges}</div>` : ""}
       ${this._workSchedule()}
       ${this._alerts()}
       <div class="footer"><a class="link" href="/dashboard-vloerverwarming/boiler"><ha-icon icon="mdi:water-boiler"></ha-icon>Boiler bekijken</a>

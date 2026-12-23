@@ -13,11 +13,6 @@ from homeassistant.const import ATTR_TEMPERATURE
 
 from custom_components import thermozona
 from custom_components.thermozona import heat_pump as heat_pump_module
-from custom_components.thermozona import price_charging as price_module
-from custom_components.thermozona.price_charging import (
-    ChargeWindow, PriceChargingManager, PriceSlot, average_price,
-    choose_charge_window, parse_prices,
-)
 from custom_components.thermozona.helpers import (
     air_coil_heating_suppressed,
     resolve_circuits,
@@ -323,10 +318,10 @@ async def test_auto_mode_keeps_pwm_integral_near_target(fake_hass):
 
 @pytest.mark.asyncio
 async def test_shutdown_closes_circuits_when_hot_water_release_fails(fake_hass):
-    from custom_components.thermozona.hot_water import HotWaterManager
+    from custom_components.thermozona.hot_water import HotWaterPriority
 
     controller = HeatPumpController(fake_hass, _config())
-    controller.hot_water = HotWaterManager(
+    controller.hot_water = HotWaterPriority(
         fake_hass, {"mode": "auto", "demand_entity": "input_boolean.dhw"}
     )
     fake_hass.states.set("switch.zone_1", "on")
@@ -350,10 +345,10 @@ async def test_shutdown_closes_circuits_when_hot_water_release_fails(fake_hass):
 def test_missing_hot_water_signal_only_blocks_when_coordination_is_enabled(
     fake_hass, mode, missing, state
 ):
-    from custom_components.thermozona.hot_water import HotWaterManager
+    from custom_components.thermozona.hot_water import HotWaterPriority
 
     entities = {"demand": "input_boolean.dhw", "activity": "binary_sensor.dhw"}
-    manager = HotWaterManager(fake_hass, {
+    manager = HotWaterPriority(fake_hass, {
         "mode": mode,
         "demand_entity": entities["demand"],
         "active_sensors": [entities["activity"]],
@@ -1692,109 +1687,6 @@ async def test_pwm_late_evaluation_does_not_create_fragment_pulse(
     await controller.async_shutdown()
 
 
-def _thermal_test_controller(fake_hass, now):
-    controller = HeatPumpController(fake_hass, _config(heat_pump_mode="sensor.mode",
-        thermal_compensation={"enabled": True, "supply_sensor": "sensor.water"}))
-    for entity, value in [("sensor.mode", "heat"), ("sensor.outside", "10"),
-                          ("sensor.water", "26"), ("sensor.living", "19.5")]:
-        fake_hass.states.set(entity, value)
-        fake_hass.states.get(entity).last_reported = now
-    return controller
-
-
-def test_pwm_uses_measured_water_and_outside_but_retains_full_output(fake_hass):
-    now = datetime.now(timezone.utc)
-    controller = _thermal_test_controller(fake_hass, now)
-    zone = _create_pwm_thermostat(fake_hass, controller)
-    warmer = zone._calculate_pwm_duty(19.5, HVACMode.HEAT, now)
-    assert zone._pwm_thermal.reason == "active"
-    assert zone.extra_state_attributes["pwm_measured_supply_c"] == 26
-    zone._reset_pwm_state(True)
-    fake_hass.states.set("sensor.outside", "0")
-    fake_hass.states.get("sensor.outside").last_reported = now
-    colder = zone._calculate_pwm_duty(19.5, HVACMode.HEAT, now)
-    assert colder > warmer
-    zone._pwm_integral = 50
-    assert zone._calculate_pwm_duty(19.5, HVACMode.HEAT, now) == 100
-
-
-def test_pwm_cooling_does_not_use_heating_compensation(fake_hass):
-    now = datetime.now(timezone.utc)
-    controller = _thermal_test_controller(fake_hass, now)
-    zone = _create_pwm_thermostat(fake_hass, controller)
-    duty = zone._calculate_pwm_duty(20.5, HVACMode.COOL, now)
-    assert duty == 16
-    assert zone._pwm_thermal.factor == 1
-    assert zone._pwm_thermal.reason == "not_space_heating"
-
-
-@pytest.mark.asyncio
-async def test_pwm_water_changes_do_not_restart_the_aligned_cycle(fake_hass, monkeypatch):
-    from custom_components.thermozona import thermostat as module
-    now = datetime.now(timezone.utc)
-    monkeypatch.setattr(module, "datetime", SimpleNamespace(now=lambda _tz: now))
-    controller = _thermal_test_controller(fake_hass, now)
-    zone = _create_pwm_thermostat(fake_hass, controller)
-    fake_hass.states.set("sensor.zone_pwm", "19.5")
-    fake_hass.states.set("switch.zone_pwm", "off")
-    await zone._control_heating()
-    before = (zone._pwm_cycle_start, zone._pwm_on_time, zone._pwm_integral)
-    fake_hass.states.set("sensor.water", "30")
-    fake_hass.states.get("sensor.water").last_reported = now
-    await zone._control_heating()
-    assert (zone._pwm_cycle_start, zone._pwm_on_time, zone._pwm_integral) == before
-    await controller.async_shutdown()
-
-
-def test_solar_forecast_trims_only_near_comfort_and_respects_zone_exposure(fake_hass):
-    now = datetime.now(timezone.utc)
-    controller = _thermal_test_controller(fake_hass, now)
-    controller._entry_config["thermal_compensation"]["solar_forecast_sensor"] = "sensor.solar"
-    fake_hass.states.set("sensor.solar", "500")
-    fake_hass.states.get("sensor.solar").last_reported = now
-    fake_hass.states.get("sensor.solar").attributes = {"unit_of_measurement": "W/m2"}
-    zone = _create_pwm_thermostat(fake_hass, controller)
-    shaded = _create_pwm_thermostat(fake_hass, controller)
-    shaded._zone_solar_weight = 0
-    assert zone._calculate_pwm_duty(19.8, HVACMode.HEAT, now) < shaded._calculate_pwm_duty(19.8, HVACMode.HEAT, now)
-    assert zone._pwm_thermal.solar_w_m2 == 500
-    zone._reset_pwm_state(True)
-    shaded._reset_pwm_state(True)
-    assert zone._calculate_pwm_duty(19, HVACMode.HEAT, now) == shaded._calculate_pwm_duty(19, HVACMode.HEAT, now)
-    assert zone._pwm_thermal.solar_w_m2 is None
-
-
-def test_recovery_compares_current_conditions_with_observed_reference(fake_hass):
-    from custom_components.thermozona.room_recovery import HeatingRate
-    from custom_components.thermozona.thermal_conditions import ThermalReference
-    now = datetime.now(timezone.utc)
-    controller = _thermal_test_controller(fake_hass, now)
-    zone = _create_thermostat(fake_hass, controller, setback_schedule="schedule.work",
-        schedule_recovery={"enabled": True})
-    zone._recovery.profile = HeatingRate(.4, 4, 2, ThermalReference(25, 10, 20))
-    assert zone._recovery_compensation().factor < 1
-    zone._recovery.profile = HeatingRate(.4, 4, 2)
-    assert zone._recovery_compensation().reason == "unreferenced_history"
-    zone._manual_mode = HVACMode.OFF
-    assert zone._recovery_compensation().factor == 1
-
-
-@pytest.mark.asyncio
-async def test_thermal_compensation_does_not_override_boiler_priority(fake_hass):
-    from custom_components.thermozona.hot_water import HotWaterManager
-    now = datetime.now(timezone.utc)
-    controller = _thermal_test_controller(fake_hass, now)
-    controller.hot_water = HotWaterManager(fake_hass, {"demand_entity": "input_boolean.dhw"})
-    fake_hass.states.set("input_boolean.dhw", "on")
-    fake_hass.states.set("switch.zone_1", "on")
-    zone = _create_thermostat(fake_hass, controller, control_mode="pwm")
-    assert controller.thermal_compensation(room_c=19, target_c=20, now=now).reason == "boiler_priority"
-    await zone._control_heating()
-    assert fake_hass.states.get("switch.zone_1").state == "off"
-    assert zone._pwm_thermal.factor == 1
-    await controller.async_shutdown()
-
-
 @pytest.mark.asyncio
 async def test_startup_hold_preserves_restored_integral_until_platforms_are_ready(fake_hass):
     controller = HeatPumpController(fake_hass, _config(heat_pump_mode="sensor.mode"))
@@ -1839,10 +1731,12 @@ async def test_startup_waits_for_first_room_reading_without_losing_integral(fake
 
 @pytest.mark.asyncio
 async def test_boiler_pause_freezes_integral_and_excludes_pause_time(fake_hass):
-    from custom_components.thermozona.hot_water import HotWaterManager
+    from custom_components.thermozona.hot_water import HotWaterPriority
     now = datetime.now(timezone.utc)
-    controller = _thermal_test_controller(fake_hass, now)
-    controller.hot_water = HotWaterManager(fake_hass, {"demand_entity": "input_boolean.dhw"})
+    controller = HeatPumpController(fake_hass, _config(heat_pump_mode="sensor.mode"))
+    fake_hass.states.set("sensor.mode", "heat")
+    fake_hass.states.set("sensor.living", "19.5")
+    controller.hot_water = HotWaterPriority(fake_hass, {"demand_entity": "input_boolean.dhw"})
     fake_hass.states.set("input_boolean.dhw", "on")
     fake_hass.states.set("switch.zone_1", "on")
     zone = _create_thermostat(fake_hass, controller, control_mode="pwm")
@@ -2169,7 +2063,7 @@ def test_air_coil_water_limit_rejects_invalid_configuration(limit):
 @pytest.mark.asyncio
 async def test_air_coil_warm_water_configuration_restores_heating(fake_hass):
     from custom_components.thermozona import climate
-    from custom_components.thermozona.hot_water import HotWaterManager
+    from custom_components.thermozona.hot_water import HotWaterPriority
 
     config = _config(heat_pump_mode="sensor.mode")
     config["zones"]["living_room"].update(
@@ -2177,7 +2071,7 @@ async def test_air_coil_warm_water_configuration_restores_heating(fake_hass):
     )
     config = thermozona.CONFIG_SCHEMA({"thermozona": config})["thermozona"]
     controller = HeatPumpController(fake_hass, config)
-    controller.hot_water = HotWaterManager(
+    controller.hot_water = HotWaterPriority(
         fake_hass, {
             "active_sensors": ["binary_sensor.dhw"],
             "demand_entity": "input_boolean.dhw",
@@ -2645,179 +2539,6 @@ def test_pwm_actuator_delay_default_value(fake_hass):
     assert thermostat._pwm_actuator_delay_minutes == 3
 
 
-# Price-aware house charging.
-
-def _price_response(start, hourly_prices, quarters=False):
-    rows = []
-    for index, price in enumerate(hourly_prices):
-        for quarter in range(4 if quarters else 1):
-            rows.append({
-                "start_time": (start + timedelta(hours=index, minutes=quarter * 15)).isoformat(),
-                "price": price,
-            })
-    return {"prices": {"home": rows}}
-
-
-@pytest.mark.parametrize("quarters", [False, True])
-def test_price_plan_selects_contiguous_cheap_block_before_peak(quarters):
-    now = datetime(2026, 11, 7, tzinfo=timezone.utc)
-    slots = parse_prices(_price_response(now, [0.4, 0.4, 0.1, 0.1, 0.1] + [0.4] * 30, quarters))
-    window = choose_charge_window(slots, now)
-    assert window.start == now + timedelta(hours=2)
-    assert window.end == now + timedelta(hours=5)
-    assert window.price == pytest.approx(0.1)
-    assert window.following_price == pytest.approx(0.4)
-
-
-def test_price_plan_requires_spread_and_complete_future_prices():
-    now = datetime(2026, 11, 7, tzinfo=timezone.utc)
-    flat = parse_prices(_price_response(now, [0.3] * 24))
-    assert choose_charge_window(flat, now) is None
-    incomplete = parse_prices(_price_response(now, [0.1, 0.1, 0.1, 0.4]))
-    assert choose_charge_window(incomplete, now) is None
-
-
-def test_price_plan_accepts_negative_prices_and_duration_weights():
-    now = datetime(2026, 11, 7, tzinfo=timezone.utc)
-    slots = parse_prices(_price_response(now, [-0.1] * 3 + [0.3] * 12))
-    assert choose_charge_window(slots, now).price == pytest.approx(-0.1)
-    weighted = [PriceSlot(now, now + timedelta(minutes=15), 0.1),
-                PriceSlot(now + timedelta(minutes=15), now + timedelta(hours=1), 0.3)]
-    assert average_price(weighted, now, now + timedelta(hours=1)) == pytest.approx(0.25)
-    assert average_price(weighted, now, now + timedelta(hours=2)) is None
-
-
-@pytest.mark.parametrize("bad", ["nan", "inf", "missing", "duplicate", "naive", "multiple_homes"])
-def test_price_parser_rejects_unsafe_or_ambiguous_data(bad):
-    now = datetime(2026, 11, 7, tzinfo=timezone.utc)
-    data = _price_response(now, [0.1] * 12, quarters=True)
-    rows = data["prices"]["home"]
-    if bad in {"nan", "inf"}:
-        rows[0]["price"] = bad
-    elif bad == "missing":
-        rows.pop(3)
-    elif bad == "duplicate":
-        rows.append(rows[0])
-    elif bad == "naive":
-        rows[0]["start_time"] = "2026-11-07T00:00:00"
-    else:
-        data["prices"]["other"] = rows
-    with pytest.raises(ValueError):
-        parse_prices(data)
-
-
-def test_price_parser_handles_clock_change_using_utc_intervals():
-    data = {"prices": {"home": [
-        {"start_time": "2026-10-25T02:00:00+02:00", "price": 0.1},
-        {"start_time": "2026-10-25T02:00:00+01:00", "price": 0.2},
-        {"start_time": "2026-10-25T03:00:00+01:00", "price": 0.3},
-    ]}}
-    slots = parse_prices(data)
-    assert all(slot.end - slot.start == timedelta(hours=1) for slot in slots)
-    assert slots[0].end == slots[1].start
-
-
-@pytest.mark.asyncio
-async def test_price_manager_preview_auto_expiry_and_failed_fetch(fake_hass, monkeypatch):
-    clock = SimpleNamespace(now=datetime(2026, 11, 7, tzinfo=timezone.utc))
-    monkeypatch.setattr(price_module, "datetime", SimpleNamespace(
-        now=lambda _tz: clock.now, fromisoformat=datetime.fromisoformat
-    ))
-    response = _price_response(clock.now, [0.1] * 3 + [0.4] * 30, quarters=True)
-    fake_hass.services.async_call = AsyncMock(return_value=response)
-    manager = PriceChargingManager(fake_hass, {"mode": "preview"}, Mock())
-    await manager.async_start()
-    assert manager.state == "preview"
-    assert manager.attributes["planned_state"] == "charging"
-    assert manager.boost == 0
-    await manager.async_set_mode("auto")
-    assert manager.boost == 0.5
-    original = manager.window
-    clock.now += timedelta(minutes=30)
-    await manager.async_refresh()
-    assert manager.window == original
-    clock.now += timedelta(hours=3)
-    assert manager.boost == 0
-    assert manager.state == "coasting"
-    fake_hass.services.async_call.side_effect = RuntimeError("provider offline")
-    await manager.async_refresh()
-    assert manager.state == "unavailable"
-    assert manager.boost == 0
-    await manager.async_stop()
-    assert manager.state == "off"
-
-
-@pytest.mark.asyncio
-async def test_price_manager_does_not_apply_response_after_disabled(fake_hass):
-    now = datetime.now(timezone.utc)
-    started, resume = asyncio.Event(), asyncio.Event()
-    async def fetch(*args, **kwargs):
-        started.set()
-        await resume.wait()
-        return _price_response(now, [0.1] * 3 + [0.4] * 12)
-    fake_hass.services.async_call = fetch
-    manager = PriceChargingManager(fake_hass, {"mode": "auto"}, Mock())
-    task = asyncio.create_task(manager.async_refresh())
-    await started.wait()
-    stop = asyncio.create_task(manager.async_set_mode("off"))
-    await asyncio.sleep(0)
-    resume.set()
-    await asyncio.gather(task, stop)
-    assert manager.boost == 0
-    assert manager.window is None
-
-
-@pytest.mark.parametrize("mode,zone_type,opt_in,expected", [
-    ("heat", "floor", True, 0.5),
-    ("heat", "floor", False, 0),
-    ("heat", "air_coil", True, 0),
-    ("cool", "floor", True, 0),
-    ("off", "floor", True, 0),
-])
-def test_price_headroom_only_applies_to_opted_in_heating_floors(fake_hass, mode, zone_type, opt_in, expected):
-    controller = HeatPumpController(fake_hass, _config(heat_pump_mode="sensor.mode"))
-    fake_hass.states.set("sensor.mode", mode)
-    now = datetime.now(timezone.utc)
-    manager = controller.price_charging
-    manager.mode = "auto"
-    manager._slots = [PriceSlot(now - timedelta(hours=1), now + timedelta(hours=4), 0.1)]
-    manager.window = ChargeWindow(now - timedelta(minutes=1), now + timedelta(hours=3), 0.1, 0.4)
-    thermostat = _create_thermostat(fake_hass, controller, price_charging=opt_in, zone_type=zone_type)
-    assert thermostat.price_charging_boost == expected
-    assert thermostat._attr_target_temperature == 20
-    assert thermostat.effective_target_temperature == 20 + expected
-
-
-@pytest.mark.asyncio
-async def test_price_charging_opens_floor_then_coasts_without_changing_comfort(fake_hass):
-    controller = HeatPumpController(fake_hass, _config(heat_pump_mode="sensor.mode"))
-    fake_hass.states.set("sensor.mode", "heat")
-    fake_hass.states.set("sensor.outside", "10")
-    fake_hass.states.set("sensor.living", "20.1")
-    fake_hass.states.set("switch.zone_1", "off")
-    thermostat = _create_thermostat(fake_hass, controller, price_charging=True)
-    now = datetime.now(timezone.utc)
-    manager = controller.price_charging
-    manager.mode = "auto"
-    manager._slots = [PriceSlot(now - timedelta(hours=1), now + timedelta(hours=4), 0.1)]
-    manager.window = ChargeWindow(now - timedelta(minutes=1), now + timedelta(hours=3), 0.1, 0.4)
-    await thermostat._control_heating()
-    assert fake_hass.states.get("switch.zone_1").state == "on"
-    assert thermostat._attr_target_temperature == 20
-    assert controller._zone_status["living_room"]["target"] == 20.5
-    fake_hass.states.set("sensor.living", "20.5")
-    await thermostat._control_heating()
-    assert fake_hass.states.get("switch.zone_1").state == "off"
-    manager.mode = "off"
-    await thermostat._control_heating()
-    assert thermostat.effective_target_temperature == 20
-    assert thermostat._attr_target_temperature == 20
-    await thermostat.async_turn_off()
-    manager.mode = "auto"
-    assert thermostat.price_charging_boost == 0
-    await controller.async_shutdown()
-
-
 @pytest.mark.parametrize("field,value", [("boost_c", "nan"), ("charge_hours", 0), ("mode", "force")])
 def test_price_schema_rejects_invalid_configuration(field, value):
     with pytest.raises(vol.Invalid):
@@ -2825,113 +2546,11 @@ def test_price_schema_rejects_invalid_configuration(field, value):
 
 
 @pytest.mark.asyncio
-async def test_price_pwm_recalculates_demand_when_charge_ends(fake_hass, monkeypatch):
-    from custom_components.thermozona import thermostat as thermostat_module
-    now = datetime(2026, 11, 7, 12, tzinfo=timezone.utc)
-    monkeypatch.setattr(thermostat_module, "datetime", SimpleNamespace(now=lambda _tz: now))
-    monkeypatch.setattr(price_module, "datetime", SimpleNamespace(now=lambda _tz: now))
-    controller = HeatPumpController(fake_hass, _config(heat_pump_mode="sensor.mode"))
-    fake_hass.states.set("sensor.mode", "heat")
-    fake_hass.states.set("sensor.outside", "10")
-    fake_hass.states.set("sensor.living", "20.1")
-    fake_hass.states.set("switch.zone_1", "off")
-    thermostat = _create_thermostat(fake_hass, controller, control_mode="pwm", price_charging=True)
-    manager = controller.price_charging
-    manager.mode = "auto"
-    manager._slots = [PriceSlot(now - timedelta(hours=1), now + timedelta(hours=4), 0.1)]
-    manager.window = ChargeWindow(now - timedelta(minutes=1), now + timedelta(hours=3), 0.1, 0.4)
-    await thermostat._control_heating()
-    assert thermostat._pwm_duty_cycle > 0
-    assert controller._zone_status["living_room"]["target"] == 20.5
-    manager.mode = "off"
-    await thermostat._control_heating()
-    assert thermostat._pwm_duty_cycle == 0
-    assert fake_hass.states.get("switch.zone_1").state == "off"
-    assert thermostat._attr_target_temperature == 20
-    await controller.async_shutdown()
-
-
-@pytest.mark.parametrize("outside", ["19", "unavailable"])
-def test_price_charging_respects_automatic_heating_lockout(fake_hass, outside):
-    controller = HeatPumpController(fake_hass, _config())
-    now = datetime.now(timezone.utc)
-    manager = controller.price_charging
-    manager.mode = "auto"
-    manager._slots = [PriceSlot(now - timedelta(hours=1), now + timedelta(hours=4), 0.1)]
-    manager.window = ChargeWindow(now - timedelta(minutes=1), now + timedelta(hours=3), 0.1, 0.4)
-    fake_hass.states.set("sensor.outside", outside)
-    thermostat = _create_thermostat(fake_hass, controller, price_charging=True)
-    assert thermostat.price_charging_boost == 0
-
-
-@pytest.mark.asyncio
-async def test_default_price_charging_does_not_fetch_and_removes_timer(fake_hass, monkeypatch):
-    remove = Mock()
-    monkeypatch.setattr(price_module, "async_track_time_interval", Mock(return_value=remove))
-    fake_hass.services.async_call = AsyncMock()
-    manager = PriceChargingManager(fake_hass, {}, Mock())
-    await manager.async_start()
-    fake_hass.services.async_call.assert_not_called()
-    await manager.async_stop()
-    remove.assert_called_once()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('mode,temperature,expected', [('monitor','49.9',False),('auto','unavailable',False),('auto','49.9',True)])
-async def test_hot_water_respects_monitor_and_sensor_validity(fake_hass,mode,temperature,expected):
-    from custom_components.thermozona.hot_water import HotWaterManager
-    now=datetime.now(timezone.utc)
-    config={'mode':mode,'temperature_sensor':'sensor.tank','soc_sensor':'sensor.soc',
-            'demand_entity':'input_boolean.dhw','source_entity':'input_select.source',
-            'last_off_entity':'input_datetime.off','started_at_entity':'input_datetime.start',
-            'start_service':'input_boolean.turn_on','stop_service':'input_boolean.turn_off',
-            'start_data':{'entity_id':'input_boolean.dhw'},'stop_data':{'entity_id':'input_boolean.dhw'}}
-    manager=HotWaterManager(fake_hass,config)
-    manager._prices.async_refresh=AsyncMock()
-    manager._prices._slots=[PriceSlot(now-timedelta(hours=1),now+timedelta(hours=3),.1)]
-    manager.window=ChargeWindow(now-timedelta(minutes=1),now+timedelta(hours=1),.1,.1)
-    for entity,value in [('sensor.tank',temperature),('sensor.soc','24'),('input_boolean.dhw','off'),('input_select.source','none'),('input_datetime.off',''),('input_datetime.start','')]:
-        fake_hass.states.set(entity,value)
-    fake_hass.states.get('input_datetime.off').attributes={'timestamp':now.timestamp()-18000}
-    fake_hass.states.get('input_datetime.start').attributes={'timestamp':now.timestamp()-86400}
-    fake_hass.services.async_call=AsyncMock()
-    await manager.async_refresh()
-    assert manager._owned is expected
-    if expected:
-        assert manager.state=='requested'
-        fake_hass.states.set('input_boolean.dhw','on')
-        fake_hass.states.set('input_select.source','price')
-        await manager.async_refresh()
-        assert manager._owned
-        manager.window=ChargeWindow(now-timedelta(hours=2),now-timedelta(minutes=1),.1,.1)
-        await manager.async_refresh()
-        assert not manager._owned
-        assert any(c.args[1]=='turn_off' for c in fake_hass.services.async_call.call_args_list)
-    else:
-        fake_hass.services.async_call.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_price_and_hot_water_select_listener_lifecycle(fake_hass):
-    from custom_components.thermozona.select import ThermozonaPriceChargingSelect,ThermozonaHotWaterSelect
-    from custom_components.thermozona.hot_water import HotWaterManager
-    controller=HeatPumpController(fake_hass,_config())
-    controller.hot_water=HotWaterManager(fake_hass,{"mode":"monitor"})
-    for cls,manager in [(ThermozonaPriceChargingSelect,controller.price_charging),(ThermozonaHotWaterSelect,controller.hot_water)]:
-        entity=cls("entry-1",controller)
-        await entity.async_added_to_hass()
-        manager._notify()
-        assert entity._attr_current_option==manager.mode
-        await entity.async_will_remove_from_hass()
-        assert not manager._listeners
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize('demand,active,blocked',[('on','off',True),('off','on',True),('off','unknown',True),('off','off',False)])
 async def test_boiler_priority_blocks_cv_until_actual_boiler_is_idle(fake_hass,demand,active,blocked):
-    from custom_components.thermozona.hot_water import HotWaterManager
+    from custom_components.thermozona.hot_water import HotWaterPriority
     controller=HeatPumpController(fake_hass,_config(heat_pump_mode='sensor.mode'))
-    controller.hot_water=HotWaterManager(fake_hass,{'demand_entity':'input_boolean.dhw','active_sensors':['binary_sensor.dhw']})
+    controller.hot_water=HotWaterPriority(fake_hass,{'demand_entity':'input_boolean.dhw','active_sensors':['binary_sensor.dhw']})
     fake_hass.states.set('input_boolean.dhw',demand)
     fake_hass.states.set('binary_sensor.dhw',active)
     fake_hass.states.set('sensor.mode','heat')
@@ -2945,47 +2564,6 @@ async def test_boiler_priority_blocks_cv_until_actual_boiler_is_idle(fake_hass,d
         assert controller._pump_state=='idle'
         assert controller._last_flow_factors['command_active'] is False
     assert thermostat._attr_target_temperature==20
-
-
-def test_house_charge_window_excludes_reserved_boiler_time():
-    now=datetime(2026,11,7,tzinfo=timezone.utc)
-    slots=parse_prices(_price_response(now,[.4,.4,.1,.1,.1,.2,.2,.2]+[.5]*20))
-    blocked=(now+timedelta(hours=3),now+timedelta(hours=4))
-    window=choose_charge_window(slots,now,excluded_windows=[blocked])
-    assert window is not None
-    assert window.end<=blocked[0] or window.start>=blocked[1]
-
-
-@pytest.mark.asyncio
-async def test_absence_schedule_lowers_office_target_and_prevents_price_charging(fake_hass):
-    controller = HeatPumpController(fake_hass, _config(heat_pump_mode="sensor.mode"))
-    fake_hass.states.set("sensor.mode", "heat")
-    fake_hass.states.set("sensor.outside", "10")
-    fake_hass.states.set("sensor.living", "19.5")
-    fake_hass.states.set("switch.zone_1", "on")
-    fake_hass.states.set("schedule.work", "on")
-    now = datetime.now(timezone.utc)
-    manager = controller.price_charging
-    manager.mode = "auto"
-    manager._slots = [PriceSlot(now-timedelta(hours=1), now+timedelta(hours=4), .1)]
-    manager.window = ChargeWindow(now-timedelta(minutes=1), now+timedelta(hours=3), .1, .4)
-    thermostat = _create_thermostat(fake_hass, controller, control_mode="pwm",
-        price_charging=True, setback_schedule="schedule.work", setback_c=1)
-    thermostat._pwm_integral = 100
-    await thermostat._control_heating()
-    assert thermostat._attr_target_temperature == 20
-    assert thermostat.target_temperature == 20
-    assert thermostat.scheduled_target_temperature == 19
-    assert thermostat.extra_state_attributes["scheduled_target_temperature"] == 19
-    assert thermostat.effective_target_temperature == 19
-    assert thermostat.price_charging_boost == 0
-    assert fake_hass.states.get("switch.zone_1").state == "off"
-    fake_hass.states.set("schedule.work", "off")
-    await thermostat._control_heating()
-    assert thermostat.target_temperature == 20
-    assert thermostat.effective_target_temperature == 20.5
-    assert thermostat.extra_state_attributes["comfort_temperature"] == 20
-    await controller.async_shutdown()
 
 
 def test_schedule_does_not_lower_cooling_target_or_enable_an_off_zone(fake_hass):
@@ -3060,27 +2638,6 @@ async def test_editing_base_in_cooling_or_off_preserves_setting(fake_hass, mode,
     await controller.async_shutdown()
 
 
-@pytest.mark.asyncio
-async def test_editing_base_during_price_boost_keeps_boost_separate(fake_hass):
-    controller = HeatPumpController(fake_hass, _config(heat_pump_mode="sensor.mode"))
-    fake_hass.states.set("sensor.mode", "heat")
-    fake_hass.states.set("sensor.living", "20")
-    now = datetime.now(timezone.utc)
-    manager = controller.price_charging
-    manager.mode = "auto"
-    manager._slots = [PriceSlot(now-timedelta(hours=1), now+timedelta(hours=4), .1)]
-    manager.window = ChargeWindow(now-timedelta(minutes=1), now+timedelta(hours=3), .1, .4)
-    thermostat = _create_thermostat(fake_hass, controller, price_charging=True)
-    await thermostat.async_set_temperature(temperature=20.5)
-    assert thermostat.target_temperature == 20.5
-    assert thermostat.scheduled_target_temperature == 20.5
-    assert thermostat.effective_target_temperature == 21
-    manager.mode = "off"
-    assert thermostat.target_temperature == 20.5
-    assert thermostat.effective_target_temperature == 20.5
-    await controller.async_shutdown()
-
-
 def _smart_hot_water_config():
     return {"mode": "auto", "temperature_sensor": "sensor.tank", "soc_sensor": "sensor.soc",
             "demand_entity": "input_boolean.dhw", "source_entity": "input_select.source",
@@ -3092,186 +2649,12 @@ def _smart_hot_water_config():
                     "loss_percent_per_hour": 1, "min_saving_percent": 5}}}
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("soc", ["24", "unavailable"])
-async def test_smart_hot_water_charges_before_learned_use_and_stops_at_bounded_target(fake_hass, monkeypatch, soc):
-    from custom_components.thermozona import hot_water as module
-    from custom_components.thermozona.thermal_planning import UsagePeriod, UsageProfile
-    clock = SimpleNamespace(now=datetime(2026, 11, 7, 4, tzinfo=timezone.utc))
-    monkeypatch.setattr(module, "datetime", SimpleNamespace(now=lambda _tz: clock.now))
-    manager = module.HotWaterManager(fake_hass, _smart_hot_water_config())
-    manager._prices.async_refresh = AsyncMock()
-    manager._prices._slots = [PriceSlot(clock.now+timedelta(hours=i),clock.now+timedelta(hours=i+1),
-        .1 if i < 1 else .4) for i in range(12)]
-    manager._usage = UsageProfile((UsagePeriod(7*60, 8, 5),), 7, 5)
-    manager._usage_updated = clock.now
-    for entity, value in [("sensor.tank", "49.8"), ("sensor.soc", soc),
-                          ("input_boolean.dhw", "off"), ("input_select.source", "none"),
-                          ("input_number.target", "50"), ("input_datetime.off", ""), ("input_datetime.start", "")]:
-        fake_hass.states.set(entity, value)
-    fake_hass.states.get("input_datetime.off").attributes = {"timestamp": clock.now.timestamp()-18000}
-    fake_hass.states.get("input_datetime.start").attributes = {"timestamp": clock.now.timestamp()-86400}
-    await manager.async_refresh()
-    assert manager._owned
-    assert 50 < manager._active_target <= 55
-    assert manager.window.end <= manager.window.use_time - timedelta(minutes=15)
-    assert fake_hass.services.calls[0][:2] == ("input_number", "set_value")
-    fake_hass.states.set("sensor.tank", str(manager._active_target))
-    fake_hass.states.set("input_select.source", "price")
-    await manager.async_refresh()
-    assert not manager._owned
-    assert any(service == "turn_off" for _, service, _, _ in fake_hass.services.calls)
-
-
-def _hot_water_start_fixture(fake_hass, monkeypatch, temperature="49.4"):
-    """Reproduce a boost with Ecoforest's five-degree startup hysteresis."""
-    from custom_components.thermozona import hot_water as module
-
-    clock = SimpleNamespace(now=datetime(2026, 11, 9, 3, 45, tzinfo=timezone.utc))
-    monkeypatch.setattr(module, "datetime", SimpleNamespace(now=lambda _tz: clock.now))
-    config = _smart_hot_water_config()
-    config["smart_charging"]["start_differential_sensor"] = "sensor.start_delta"
-    config["heating_active_sensor"] = "binary_sensor.actual_dhw"
-    config["active_sensors"] = ["binary_sensor.actual_dhw", "sensor.bus_dhw"]
-    manager = module.HotWaterManager(fake_hass, config)
-    manager._prices.async_refresh = AsyncMock()
-    manager._prices._slots = [PriceSlot(clock.now, clock.now + timedelta(hours=2), .1)]
-    manager._refresh_usage = AsyncMock()
-    window = ChargeWindow(clock.now, clock.now + timedelta(hours=1), .1, .4,
-                          target_temperature=53.5)
-    manager._smart_window = Mock(return_value=window)
-    for entity, value in [
-        ("sensor.tank", temperature), ("sensor.soc", "24"),
-        ("input_boolean.dhw", "off"), ("input_select.source", "none"),
-        ("input_number.target", "50"), ("input_datetime.off", ""),
-        ("input_datetime.start", ""), ("sensor.start_delta", "5"),
-        ("binary_sensor.actual_dhw", "off"), ("sensor.bus_dhw", "0"),
-    ]:
-        fake_hass.states.set(entity, value)
-    fake_hass.states.get("input_datetime.off").attributes = {"timestamp": clock.now.timestamp()-18000}
-    fake_hass.states.get("input_datetime.start").attributes = {"timestamp": clock.now.timestamp()-86400}
-    return manager, clock
-
-
-@pytest.mark.asyncio
-async def test_hot_water_boost_crosses_native_start_threshold_within_limit(fake_hass, monkeypatch):
-    manager, _clock = _hot_water_start_fixture(fake_hass, monkeypatch)
-    await manager.async_refresh()
-
-    assert manager._active_target == 55
-    assert float(fake_hass.states.get("input_number.target").state) == 55
-    assert manager._active_target - 5 > 49.4
-    assert manager.blocks_space_heating
-    assert manager.attributes["heating_confirmed"] is False
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("temperature", ["50", "50.2"])
-async def test_hot_water_skips_unreachable_start_without_blocking_rooms(fake_hass, monkeypatch, temperature):
-    manager, _clock = _hot_water_start_fixture(fake_hass, monkeypatch, temperature)
-    await manager.async_refresh()
-
-    assert manager.state == "waiting_for_start_threshold"
-    assert not manager._owned
-    assert not manager.blocks_space_heating
-    assert fake_hass.services.calls == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("differential,unit", [
-    ("unavailable", "°C"), ("nan", "°C"), ("inf", "°C"),
-    ("-1", "°C"), ("21", "°C"), ("5", "°F"),
-])
-async def test_hot_water_skips_invalid_start_differential(fake_hass, monkeypatch, differential, unit):
-    manager, _clock = _hot_water_start_fixture(fake_hass, monkeypatch)
-    fake_hass.states.set("sensor.start_delta", differential)
-    fake_hass.states.get("sensor.start_delta").attributes = {"unit_of_measurement": unit}
-    await manager.async_refresh()
-
-    assert manager.state == "start_conditions_unavailable"
-    assert not manager.blocks_space_heating
-    assert fake_hass.services.calls == []
-
-
-@pytest.mark.asyncio
-async def test_hot_water_releases_unconfirmed_start_and_does_not_retry_same_window(fake_hass, monkeypatch):
-    manager, clock = _hot_water_start_fixture(fake_hass, monkeypatch)
-    await manager.async_refresh()
-    fake_hass.states.set("input_select.source", "price")
-    fake_hass.states.set("sensor.bus_dhw", "1")
-    clock.now += timedelta(minutes=4)
-    await manager.async_refresh()
-    assert manager.state == "waiting_for_start"
-
-    clock.now += timedelta(minutes=6)
-    await manager.async_refresh()
-    assert manager.state == "start_failed"
-    assert manager.error == "heating_not_started"
-    assert fake_hass.states.get("input_boolean.dhw").state == "off"
-    assert not manager._owned
-    # A protected gateway can retain demand for its minimum-runtime stop delay.
-    assert manager.blocks_space_heating
-    fake_hass.states.set("sensor.bus_dhw", "0")
-    fake_hass.states.set("input_select.source", "none")
-    assert not manager.blocks_space_heating
-
-    writes = len(fake_hass.services.calls)
-    clock.now += timedelta(minutes=1)
-    await manager.async_refresh()
-    assert manager.state == "start_failed"
-    assert len(fake_hass.services.calls) == writes
-
-
-@pytest.mark.asyncio
-async def test_hot_water_native_activity_confirms_start_and_target_ends_request(fake_hass, monkeypatch):
-    manager, clock = _hot_water_start_fixture(fake_hass, monkeypatch)
-    await manager.async_refresh()
-    fake_hass.states.set("input_select.source", "price")
-    fake_hass.states.set("binary_sensor.actual_dhw", "on")
-    clock.now += timedelta(minutes=4)
-    await manager.async_refresh()
-    assert manager.state == "heating"
-    assert manager.attributes["heating_confirmed"] is True
-
-    clock.now += timedelta(minutes=10)
-    await manager.async_refresh()
-    assert manager._owned
-    assert manager.error is None
-    fake_hass.states.set("sensor.tank", "55")
-    await manager.async_refresh()
-    assert not manager._owned
-    assert fake_hass.states.get("input_boolean.dhw").state == "off"
-    assert manager.attributes["request_started_at"] is None
-
-
-@pytest.mark.asyncio
-async def test_hot_water_does_not_start_without_configured_activity_feedback(fake_hass, monkeypatch):
-    manager, _clock = _hot_water_start_fixture(fake_hass, monkeypatch)
-    fake_hass.states.set("binary_sensor.actual_dhw", "unavailable")
-    await manager.async_refresh()
-    assert not manager._owned
-    assert fake_hass.services.calls == []
-
-
-@pytest.mark.asyncio
-async def test_hot_water_restarted_pending_request_still_times_out(fake_hass, monkeypatch):
-    manager, clock = _hot_water_start_fixture(fake_hass, monkeypatch)
-    fake_hass.states.set("input_boolean.dhw", "on")
-    fake_hass.states.set("input_select.source", "price")
-    fake_hass.states.set("input_number.target", "55")
-    fake_hass.states.get("input_datetime.start").attributes = {"timestamp": clock.now.timestamp()-720}
-    await manager.async_refresh()
-    assert manager.state == "start_failed"
-    assert manager.error == "heating_not_started"
-    assert fake_hass.states.get("input_boolean.dhw").state == "off"
-
-
 @pytest.mark.parametrize("activity,blocked", [("off", False), ("on", True), ("unavailable", True)])
 def test_hot_water_verification_signal_also_protects_native_priority(fake_hass, activity, blocked):
-    from custom_components.thermozona.hot_water import HotWaterManager
+    from custom_components.thermozona.hot_water import HotWaterPriority
 
     controller = HeatPumpController(fake_hass, _config())
-    controller.hot_water = HotWaterManager(fake_hass, {
+    controller.hot_water = HotWaterPriority(fake_hass, {
         "demand_entity": "input_boolean.dhw",
         "heating_active_sensor": "binary_sensor.actual_dhw",
     })
@@ -3289,21 +2672,6 @@ def test_hot_water_schema_rejects_invalid_start_timeout(minutes):
     hot_water["start_timeout_minutes"] = minutes
     with pytest.raises(vol.Invalid):
         thermozona.CONFIG_SCHEMA({"thermozona": _config(hot_water=hot_water)})
-
-
-@pytest.mark.asyncio
-async def test_smart_hot_water_does_not_guess_usage_when_history_fails(fake_hass, monkeypatch):
-    from custom_components.thermozona import hot_water as module
-    monkeypatch.setattr(module, "async_temperature_history", AsyncMock(side_effect=RuntimeError("history offline")))
-    manager = module.HotWaterManager(fake_hass, _smart_hot_water_config())
-    manager._prices.async_refresh = AsyncMock()
-    now = datetime.now(timezone.utc)
-    manager._prices._slots = [PriceSlot(now, now+timedelta(hours=24), .1)]
-    await manager._refresh_usage(now)
-    assert not manager._usage.periods
-    assert manager._smart_window(manager._prices._slots, now) is None
-    assert manager._usage_error == "usage_history_unavailable"
-    assert fake_hass.services.calls == []
 
 
 @pytest.mark.asyncio
@@ -3343,138 +2711,6 @@ def test_setback_schema_rejects_invalid_offsets(value):
         thermozona.CONFIG_SCHEMA({"thermozona": config})
 
 
-@pytest.mark.asyncio
-async def test_recovery_restores_normal_comfort_early_without_price_boost(fake_hass, monkeypatch):
-    from custom_components.thermozona import thermostat as module
-    from custom_components.thermozona.room_recovery import HeatingRate
-    from custom_components.thermozona.hot_water import HotWaterManager
-    now = datetime(2026, 11, 9, 15, tzinfo=timezone.utc)
-    monkeypatch.setattr(module, "datetime", SimpleNamespace(now=lambda _tz: now))
-    controller = HeatPumpController(fake_hass, _config(heat_pump_mode="sensor.mode"))
-    fake_hass.states.set("sensor.mode", "heat")
-    fake_hass.states.set("sensor.living", "19")
-    fake_hass.states.set("sensor.outside", "10")
-    fake_hass.states.set("schedule.work", "on")
-    fake_hass.states.get("schedule.work").attributes = {"next_event": now+timedelta(hours=2)}
-    thermostat = _create_thermostat(fake_hass, controller, setback_schedule="schedule.work",
-        price_charging=True, schedule_recovery={"enabled": True})
-    original_call = fake_hass.services.async_call
-    fake_hass.services.async_call = AsyncMock(return_value={
-        "schedule.work": {"monday": [{"from": "08:00", "to": "17:00"}]},
-    })
-    await thermostat._async_refresh_recovery_schedule()
-    fake_hass.services.async_call = original_call
-    thermostat._recovery.profile = HeatingRate(.4, 10, 3)
-    assert thermostat.recovery_plan.active
-    assert thermostat.target_temperature == 20
-    assert thermostat._attr_target_temperature == 20
-    assert thermostat.price_charging_boost == 0
-    # Early recovery is still ordinary demand, subject to the boiler interlock.
-    controller.hot_water = HotWaterManager(fake_hass, {"demand_entity": "input_boolean.dhw"})
-    fake_hass.states.set("input_boolean.dhw", "on")
-    await thermostat._control_heating()
-    assert fake_hass.states.get("switch.zone_1").state == "off"
-    assert thermostat.extra_state_attributes["recovery_waiting_for_boiler"]
-    await controller.async_shutdown()
-
-
-@pytest.mark.asyncio
-async def test_recovery_uses_actual_absence_end_and_refreshes_changes(fake_hass, monkeypatch):
-    from custom_components.thermozona import thermostat as module
-    from zoneinfo import ZoneInfo
-    zone = ZoneInfo("Europe/Amsterdam")
-    now = datetime(2026, 11, 22, 23, tzinfo=zone).astimezone(timezone.utc)
-    monkeypatch.setattr(module, "datetime", SimpleNamespace(now=lambda _tz: now))
-    fake_hass.config = SimpleNamespace(time_zone="Europe/Amsterdam")
-    controller = HeatPumpController(fake_hass, _config(heat_pump_mode="sensor.mode"))
-    fake_hass.states.set("sensor.mode", "heat")
-    fake_hass.states.set("sensor.living", "19")
-    fake_hass.states.set("schedule.work", "on")
-    state = fake_hass.states.get("schedule.work")
-    state.last_updated = now
-    state.attributes = {"next_event": now + timedelta(hours=1)}
-    thermostat = _create_thermostat(fake_hass, controller, setback_schedule="schedule.work",
-        schedule_recovery={"enabled": True})
-    fake_hass.services.async_call = AsyncMock(return_value={
-        "schedule.work": {day: [{"from": "00:00", "to": "24:00"}]
-                          for day in ("friday", "saturday", "sunday", "monday")},
-    })
-    await thermostat._async_refresh_recovery_schedule()
-    assert not thermostat.recovery_plan.active
-    assert thermostat.scheduled_target_temperature == 19
-    assert thermostat.recovery_plan.ready_at == now + timedelta(hours=25)
-    await thermostat._async_refresh_recovery_schedule()
-    assert fake_hass.services.async_call.await_count == 1
-    state.last_updated += timedelta(seconds=1)
-    fake_hass.services.async_call.return_value = {
-        "schedule.work": {"sunday": [{"from": "00:00", "to": "24:00"}]},
-    }
-    await thermostat._async_refresh_recovery_schedule()
-    assert thermostat.recovery_plan.active
-    assert thermostat.scheduled_target_temperature == 20
-    assert thermostat._attr_target_temperature == 20
-    await controller.async_shutdown()
-
-
-@pytest.mark.asyncio
-async def test_recovery_schedule_failure_does_not_trust_midnight(fake_hass, monkeypatch):
-    from custom_components.thermozona import thermostat as module
-    now = datetime(2026, 11, 22, 23, tzinfo=timezone.utc)
-    monkeypatch.setattr(module, "datetime", SimpleNamespace(now=lambda _tz: now))
-    controller = HeatPumpController(fake_hass, _config(heat_pump_mode="sensor.mode"))
-    fake_hass.states.set("sensor.mode", "heat")
-    fake_hass.states.set("sensor.living", "19")
-    fake_hass.states.set("schedule.work", "on")
-    fake_hass.states.get("schedule.work").attributes = {"next_event": now + timedelta(hours=1)}
-    thermostat = _create_thermostat(fake_hass, controller, setback_schedule="schedule.work",
-        schedule_recovery={"enabled": True})
-    fake_hass.services.async_call = AsyncMock(side_effect=TimeoutError)
-    await thermostat._async_refresh_recovery_schedule()
-    assert thermostat._recovery_schedule_error == "schedule_unavailable"
-    assert not thermostat.recovery_plan.active
-    assert thermostat.scheduled_target_temperature == 19
-    now += timedelta(minutes=1)
-    fake_hass.services.async_call.side_effect = None
-    fake_hass.services.async_call.return_value = {
-        "schedule.work": {"sunday": [{"from": "00:00", "to": "24:00"}]},
-    }
-    await thermostat._async_refresh_recovery_schedule()
-    assert thermostat._recovery_schedule_error is None
-    assert thermostat.recovery_plan.active
-    fake_hass.states.set("schedule.work", "off")
-    assert thermostat.scheduled_target_temperature == 20
-    await controller.async_shutdown()
-
-
-@pytest.mark.parametrize("mode,manual,current", [
-    ("cool", HVACMode.AUTO, "19"), ("heat", HVACMode.OFF, "19"),
-    ("heat", HVACMode.AUTO, "unavailable"), ("off", HVACMode.AUTO, "19"),
-])
-def test_recovery_cannot_activate_off_cooling_or_missing_sensor(fake_hass, mode, manual, current):
-    controller = HeatPumpController(fake_hass, _config(heat_pump_mode="sensor.mode"))
-    fake_hass.states.set("sensor.mode", mode)
-    fake_hass.states.set("sensor.living", current)
-    fake_hass.states.set("schedule.work", "on")
-    fake_hass.states.get("schedule.work").attributes = {
-        "next_event": datetime.now(timezone.utc)+timedelta(minutes=30)}
-    thermostat = _create_thermostat(fake_hass, controller, setback_schedule="schedule.work",
-        schedule_recovery={"enabled": True})
-    thermostat._manual_mode = manual
-    assert not thermostat.recovery_plan.active
-
-
-@pytest.mark.asyncio
-async def test_recovery_learning_task_is_cancelled_on_removal(fake_hass):
-    controller = HeatPumpController(fake_hass, _config())
-    thermostat = _create_thermostat(fake_hass, controller, setback_schedule="schedule.work",
-        schedule_recovery={"enabled": True})
-    thermostat._recovery_task = asyncio.create_task(asyncio.Event().wait())
-    task = thermostat._recovery_task
-    await thermostat.async_prepare_shutdown()
-    assert task.cancelled()
-    assert thermostat._recovery_task is None
-
-
 @pytest.mark.parametrize("field,value", [("max_temperature", 49), ("target_entity", "switch.boiler"),
                                          ("min_days", 8), ("normal_temperature", "nan")])
 def test_smart_hot_water_schema_rejects_inconsistent_or_invalid_limits(field, value):
@@ -3482,44 +2718,3 @@ def test_smart_hot_water_schema_rejects_inconsistent_or_invalid_limits(field, va
     hot_water["smart_charging"][field] = value
     with pytest.raises(vol.Invalid):
         thermozona.CONFIG_SCHEMA({"thermozona": _config(hot_water=hot_water)})
-
-
-@pytest.mark.asyncio
-async def test_smart_hot_water_skips_price_boost_without_useful_advantage(fake_hass):
-    from custom_components.thermozona.hot_water import HotWaterManager
-    from custom_components.thermozona.thermal_planning import UsagePeriod, UsageProfile
-    manager = HotWaterManager(fake_hass, _smart_hot_water_config())
-    manager._prices.async_refresh = AsyncMock()
-    now = datetime.now(timezone.utc)
-    manager._usage_updated = now
-    manager._usage = UsageProfile((UsagePeriod((now.hour * 60 + now.minute + 240) % 1440, 8, 5),), 7, 5)
-    manager._prices._slots = [PriceSlot(now, now+timedelta(hours=30), .3)]
-    for e, v in [("sensor.tank", "49.8"), ("sensor.soc", "24"), ("input_boolean.dhw", "off"), ("input_select.source", "none"), ("input_datetime.off", "")]:
-        fake_hass.states.set(e, v)
-    fake_hass.states.get("input_datetime.off").attributes = {"timestamp": now.timestamp()-18000}
-    await manager.async_refresh()
-    assert manager.state == "no_economic_window"
-    assert not manager._owned
-    assert manager.window is None
-    assert fake_hass.services.calls == []
-
-
-@pytest.mark.asyncio
-async def test_hot_water_does_not_request_heat_if_disabled_during_history_fetch(fake_hass):
-    from custom_components.thermozona.hot_water import HotWaterManager
-    manager = HotWaterManager(fake_hass, _smart_hot_water_config())
-    entered, resume = asyncio.Event(), asyncio.Event()
-    manager._prices.async_refresh = AsyncMock()
-    async def pending_history(_now):
-        entered.set()
-        await resume.wait()
-    manager._refresh_usage = pending_history
-    refreshing = asyncio.create_task(manager.async_refresh())
-    await entered.wait()
-    disabling = asyncio.create_task(manager.async_set_mode("off"))
-    await asyncio.sleep(0)
-    resume.set()
-    await asyncio.gather(refreshing, disabling)
-    assert manager.state == "off"
-    assert not manager._owned
-    assert fake_hass.services.calls == []

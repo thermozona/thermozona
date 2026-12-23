@@ -54,6 +54,21 @@ test("boiler row distinguishes failed and unconfirmed requests from heating", ()
   }
 });
 
+test("charging rows need Thermozona Pro, and a licence to switch on", () => {
+  const { card } = fixture();
+  const row = kind => card._row(kind, "Laden", "mdi:home");
+  assert.equal(row("house"), "");
+  card._hass.states["select.thermozona_hot_water"] = { state: "monitor", attributes: {} };
+  card._hass.states["sensor.thermozona_hot_water"] = { state: "monitor", attributes: { planning_available: false } };
+  assert.equal(row("boiler"), "");
+  card._hass.states["sensor.thermozona_price_charging"] = { state: "preview", attributes: {} };
+  for (const [options, disabled] of [[["off", "preview"], true], [["off", "preview", "auto"], false]]) {
+    card._hass.states["select.thermozona_price_charging"] = { state: "preview", attributes: { options } };
+    assert.equal(/<button[^>]*disabled/.test(row("house")), disabled);
+    assert.ok(row("house").includes("Alleen bekijken"));
+  }
+});
+
 for (const hassFirst of [false, true]) {
   test(`dedicated schedule view opens directly with hass ${hassFirst ? "before" : "after"} config`, async () => {
     const { card } = fixture();

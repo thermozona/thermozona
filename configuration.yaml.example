@@ -76,7 +76,10 @@ thermozona:
   # pwm_staggering: false
   # demand_off_delay_minutes: 0
 
-  # Optional Tibber-based house charging: inspect the plan before choosing auto.
+  # Thermozona Pro: licence key, and planning features that need it.
+  # pro:
+  #   license_key: !secret thermozona_license_key
+  # Tibber-based house charging: inspect the plan before choosing auto.
   # price_charging:
   #   mode: preview
   #   boost_c: 0.5
@@ -89,7 +92,7 @@ thermozona:
   #     loss_percent_per_hour: 1.0
   #     min_saving_percent: 5
 
-  # Optional hot-water start checks (add the gateway options from README).
+  # Pro: hot-water start checks and smart charging (add the gateway options from README).
   # hot_water:
   #   heating_active_sensor: binary_sensor.heatpump_dhw_demand_internal
   #   start_timeout_minutes: 10
@@ -133,7 +136,7 @@ thermozona:
       # price_charging: true
       # setback_schedule: schedule.office_away
       # setback_c: 1.0
-      # Optional learned warm-up before the schedule period ends.
+      # Pro: learned warm-up before the schedule period ends.
       # schedule_recovery:
       #   enabled: true
       #   fallback_minutes: 120

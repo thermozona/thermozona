@@ -9,5 +9,19 @@
         "description": "Thermozona is configured via configuration.yaml. Please follow the instructions in the README."
       }
     }
+  },
+  "issues": {
+    "pro_not_installed": {
+      "title": "Some settings need Thermozona Pro",
+      "description": "Your configuration uses planning features that are part of Thermozona Pro: {features}. Thermozona Pro is not installed, so these settings do nothing. Room heating, schedules, boiler priority and all protections keep working.\n\nInstall Thermozona Pro and restart Home Assistant, or remove these settings."
+    },
+    "pro_incompatible": {
+      "title": "Thermozona Pro does not match this version",
+      "description": "The installed Thermozona Pro does not work with this version of Thermozona, so planning is off. Room heating, schedules, boiler priority and all protections keep working.\n\nUpdate both to their latest versions and restart Home Assistant."
+    },
+    "pro_failed": {
+      "title": "Thermozona Pro could not be loaded",
+      "description": "Planning is off because Thermozona Pro could not be loaded. Room heating, schedules, boiler priority and all protections keep working.\n\nCheck the Home Assistant log for the cause."
+    }
   }
 }

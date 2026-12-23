@@ -3,11 +3,23 @@
 """PWM/PI helpers."""
 from __future__ import annotations
 
+import math
 from datetime import datetime, timedelta, timezone
 
 from homeassistant.components.climate import HVACMode
 
-from ..thermal_conditions import compensate_duty
+MIN_THERMAL_FACTOR = 0.75
+MAX_THERMAL_FACTOR = 1.25
+
+
+def compensate_duty(duty: float, factor: float) -> float:
+    """Trim partial demand smoothly, preserving zero and full heat requests."""
+    duty = max(0.0, min(100.0, duty))
+    if not math.isfinite(factor):
+        return duty
+    factor = max(MIN_THERMAL_FACTOR, min(MAX_THERMAL_FACTOR, factor))
+    trim = duty * (factor - 1) * (1 - duty / 100)
+    return max(0.0, min(100.0, duty + trim))
 
 
 def get_aligned_pwm_cycle_start(

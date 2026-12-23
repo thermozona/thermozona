@@ -32,8 +32,9 @@ async def async_setup_entry(
     entities = [
             ThermozonaHeatPumpStatusSensor(config_entry.entry_id, controller),
             ThermozonaFlowTemperatureSensor(config_entry.entry_id, controller),
-            ThermozonaPriceChargingSensor(config_entry.entry_id, controller),
         ]
+    if controller.price_charging.has_planner:
+        entities.append(ThermozonaPriceChargingSensor(config_entry.entry_id, controller))
     if controller.hot_water is not None:
         entities.append(ThermozonaHotWaterSensor(config_entry.entry_id, controller))
     async_add_entities(entities)

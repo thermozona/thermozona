@@ -19,6 +19,7 @@ Guidance for coding agents working in this repository.
 ## Repository layout
 
 - Integration code: `custom_components/thermozona/`.
+- Planning interface for the separate Thermozona Pro package: `planning.py`. Never add Pro code, licence keys or signing keys to this repository.
 - Tests: `tests/`.
 - Example HA config: `configuration.yaml.example`.
 - Docs: `README.md` and `docs/`.
