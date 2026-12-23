@@ -725,36 +725,6 @@ class HeatPumpController:
             self._last_auto_effective_mode = HVACMode.OFF
             return self._last_auto_effective_mode
 
-        weighted_deltas: list[tuple[float, float]] = []
-        for status in self._zone_status.values():
-            current = float(status["current"])
-            heat_target = float(status["target"])
-            cool_target = float(status.get("cooling_target", heat_target))
-            if current < heat_target:
-                delta = current - heat_target
-            elif current > cool_target:
-                delta = current - cool_target
-            else:
-                continue
-            if abs(delta) <= 0.2:
-                continue
-            weight = max(0.1, float(status.get("zone_flow_weight", 1.0)))
-            weighted_deltas.append((delta, weight))
-
-        if not weighted_deltas:
-            self._last_auto_effective_mode = HVACMode.OFF
-            return self._last_auto_effective_mode
-
-        total_weight = sum(weight for _, weight in weighted_deltas)
-        avg_delta = (
-            sum(delta * weight for delta, weight in weighted_deltas) / total_weight
-        )
-        candidate = HVACMode.OFF
-        if avg_delta > 0.2:
-            candidate = HVACMode.COOL
-        elif avg_delta < -0.2:
-            candidate = HVACMode.HEAT
-
         outside_temp = self._read_entity_float(self._outside_temp_sensor())
         if self._outside_temp_sensor() is not None and outside_temp is None:
             self._last_auto_effective_mode = HVACMode.OFF
@@ -780,14 +750,44 @@ class HeatPumpController:
             )
         )
 
-        if candidate == HVACMode.OFF:
-            self._last_auto_effective_mode = HVACMode.OFF
-            return self._last_auto_effective_mode
+        weighted_deltas: list[tuple[float, float]] = []
+        for status in self._zone_status.values():
+            current = float(status["current"])
+            heat_target = float(status["target"])
+            cool_target = float(status.get("cooling_target", heat_target))
+            if current < heat_target:
+                delta = current - heat_target
+            elif current > cool_target:
+                delta = current - cool_target
+            else:
+                continue
+            if abs(delta) <= 0.2:
+                continue
+            # Demand that cannot be served must not cancel demand that can.
+            if (delta < 0 and heat_locked) or (delta > 0 and cool_locked):
+                continue
+            weight = max(0.1, float(status.get("zone_flow_weight", 1.0)))
+            weighted_deltas.append((delta, weight))
 
-        if (candidate == HVACMode.HEAT and heat_locked) or (
-            candidate == HVACMode.COOL and cool_locked
-        ):
-            self._last_auto_effective_mode = HVACMode.OFF
+        avg_delta = 0.0
+        if weighted_deltas:
+            total_weight = sum(weight for _, weight in weighted_deltas)
+            avg_delta = (
+                sum(delta * weight for delta, weight in weighted_deltas) / total_weight
+            )
+        if avg_delta > 0.2:
+            candidate = HVACMode.COOL
+        elif avg_delta < -0.2:
+            candidate = HVACMode.HEAT
+        else:
+            # Near target, keep the direction so that zone hysteresis and PWM
+            # can finish their work. Zones without demand still close.
+            direction_locked = (
+                heat_locked if self._last_auto_mode == HVACMode.HEAT else cool_locked
+            )
+            self._last_auto_effective_mode = (
+                HVACMode.OFF if direction_locked else self._last_auto_mode
+            )
             return self._last_auto_effective_mode
 
         if candidate == self._last_auto_mode:
@@ -1595,9 +1595,19 @@ class HeatPumpController:
     async def async_shutdown(self) -> None:
         """Close all circuits and clear demand before unload or reload."""
         self._shutting_down = True
-        await self.price_charging.async_stop()
-        if self.hot_water is not None:
-            await self.hot_water.async_stop()
+        for manager in (self.price_charging, self.hot_water):
+            if manager is None:
+                continue
+            try:
+                await manager.async_stop()
+            except Exception as exc:
+                # Closing the circuits must not depend on an external gateway.
+                _LOGGER.error(
+                    "%s: Failed to stop %s during unload: %s",
+                    DOMAIN,
+                    type(manager).__name__,
+                    exc,
+                )
         if self._demand_off_task is not None:
             self._demand_off_task.cancel()
             self._demand_off_task = None

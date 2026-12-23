@@ -115,12 +115,19 @@ class HotWaterManager(PriceChargingManager):
     @property
     def blocks_space_heating(self) -> bool:
         """Keep the shared heat pump available to requested or native water heating."""
-        demand = self._state("demand_entity")
-        if self._owned or demand is None or demand.state != "off":
+        if self._owned:
             return True
-        for entity_id in self._activity_entities():
+        inactive = {"off", "0", "0.0"}
+        for entity_id, idle_states in (
+            (self._config["demand_entity"], {"off"}),
+            *((entity_id, inactive) for entity_id in self._activity_entities()),
+        ):
             state = self._hass.states.get(entity_id)
-            if state is None or state.state not in {"off", "0", "0.0"}:
+            if state is None or state.state in {"unknown", "unavailable"}:
+                # With coordination off, a missing signal must not stop heating.
+                if self.mode != "off":
+                    return True
+            elif state.state not in idle_states:
                 return True
         return False
 
@@ -259,9 +266,11 @@ class HotWaterManager(PriceChargingManager):
         if self._remove_state_listener is not None:
             self._remove_state_listener()
             self._remove_state_listener = None
-        await self._release()
-        await super().async_stop()
-        self._reason = "off"
+        try:
+            await self._release()
+        finally:
+            await super().async_stop()
+            self._reason = "off"
 
     async def async_refresh(self, *_: Any) -> None:
         async with self._lock:

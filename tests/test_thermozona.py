@@ -229,14 +229,16 @@ def test_auto_mode_and_flow_temperature_calculation_uses_zone_status(fake_hass):
         (19, 19, HVACMode.OFF),
         (19, 23, HVACMode.OFF),
         (20, 23, HVACMode.COOL),
-        (10, 21, HVACMode.OFF),
+        (10, 21, HVACMode.HEAT),
+        (19, 21, HVACMode.OFF),
+        (10, 23, HVACMode.HEAT),
         ("unknown", 19, HVACMode.OFF),
         ("unavailable", 19, HVACMode.OFF),
         ("nan", 19, HVACMode.OFF),
         ("inf", 19, HVACMode.OFF),
     ],
 )
-def test_auto_mode_respects_outdoor_lockouts_and_idle_demand(
+def test_auto_mode_respects_outdoor_lockouts(
     fake_hass, outside, current, expected
 ):
     controller = HeatPumpController(fake_hass, _config())
@@ -264,6 +266,108 @@ def test_auto_mode_uses_zone_weights(fake_hass):
     controller.update_zone_status("warm", target=21, current=23, zone_flow_weight=3)
 
     assert controller.determine_auto_mode() == HVACMode.COOL
+
+
+@pytest.mark.parametrize(
+    ("outside", "expected"), [(2, HVACMode.HEAT), (25, HVACMode.COOL)]
+)
+def test_auto_mode_ignores_demand_in_a_locked_direction(fake_hass, outside, expected):
+    controller = HeatPumpController(fake_hass, _config())
+    fake_hass.states.set("sensor.outside", str(outside))
+    controller.update_zone_status("cold", target=20, current=19)
+    controller.update_zone_status("warm", target=20, current=21)
+
+    for warm, cold in ((21.5, 19), (21, 19), (21, 18)):
+        controller.update_zone_status("warm", target=20, current=warm)
+        controller.update_zone_status("cold", target=20, current=cold)
+        assert controller.determine_auto_mode() == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outside", "readings"),
+    [
+        (5, (("20.7", "on"), ("20.9", "on"), ("21.1", "on"), ("21.3", "off"))),
+        (30, (("21.3", "on"), ("21.1", "on"), ("20.9", "on"), ("20.7", "off"))),
+    ],
+)
+async def test_auto_mode_completes_bang_bang_hysteresis(fake_hass, outside, readings):
+    controller = HeatPumpController(fake_hass, _config())
+    fake_hass.states.set("sensor.outside", str(outside))
+    fake_hass.states.set("switch.zone_1", "off")
+    thermostat = _create_thermostat(fake_hass, controller)
+    thermostat._attr_target_temperature = 21
+
+    for temperature, circuit in readings:
+        fake_hass.states.set("sensor.living", temperature)
+        await thermostat._control_heating()
+        assert fake_hass.states.get("switch.zone_1").state == circuit
+
+
+@pytest.mark.asyncio
+async def test_auto_mode_keeps_pwm_integral_near_target(fake_hass):
+    controller = HeatPumpController(fake_hass, _config())
+    fake_hass.states.set("sensor.outside", "5")
+    fake_hass.states.set("switch.zone_1", "off")
+    fake_hass.states.set("sensor.living", "20.9")
+    thermostat = _create_thermostat(fake_hass, controller, control_mode="pwm")
+    thermostat._attr_target_temperature = 21
+    thermostat._pwm_integral = 10
+    thermostat._pwm_integral_mode = HVACMode.HEAT
+
+    await thermostat._control_heating()
+
+    assert thermostat._pwm_integral >= 10
+    assert thermostat._pwm_duty_cycle > 0
+
+
+@pytest.mark.asyncio
+async def test_shutdown_closes_circuits_when_hot_water_release_fails(fake_hass):
+    from custom_components.thermozona.hot_water import HotWaterManager
+
+    controller = HeatPumpController(fake_hass, _config())
+    controller.hot_water = HotWaterManager(
+        fake_hass, {"mode": "auto", "demand_entity": "input_boolean.dhw"}
+    )
+    fake_hass.states.set("switch.zone_1", "on")
+    controller.hot_water._owned = True
+    timer_removed = []
+    controller.hot_water._unsubscribe = lambda: timer_removed.append(True)
+
+    async def fail(_start):
+        raise RuntimeError("gateway down")
+
+    controller.hot_water._gateway = fail
+    await controller.async_shutdown()
+
+    assert fake_hass.states.get("switch.zone_1").state == "off"
+    assert timer_removed == [True]
+
+
+@pytest.mark.parametrize("mode", ["off", "monitor", "auto"])
+@pytest.mark.parametrize("missing", ["demand", "activity"])
+@pytest.mark.parametrize("state", [None, "unknown", "unavailable"])
+def test_missing_hot_water_signal_only_blocks_when_coordination_is_enabled(
+    fake_hass, mode, missing, state
+):
+    from custom_components.thermozona.hot_water import HotWaterManager
+
+    entities = {"demand": "input_boolean.dhw", "activity": "binary_sensor.dhw"}
+    manager = HotWaterManager(fake_hass, {
+        "mode": mode,
+        "demand_entity": entities["demand"],
+        "active_sensors": [entities["activity"]],
+    })
+    for name, entity_id in entities.items():
+        if name != missing:
+            fake_hass.states.set(entity_id, "off")
+        elif state is not None:
+            fake_hass.states.set(entity_id, state)
+
+    assert manager.blocks_space_heating is (mode != "off")
+
+    fake_hass.states.set(entities[missing], "on")
+    assert manager.blocks_space_heating
 
 
 def test_auto_mode_waits_idle_until_changeover_expires(fake_hass, monkeypatch):

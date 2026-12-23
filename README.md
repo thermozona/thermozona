@@ -236,7 +236,7 @@ Legacy `groups` is still accepted as an alias for `circuits`, but new configs sh
 
 ### Automatic Mode
 
-Automatic mode uses room temperature errors weighted by `zone_flow_weight`, ignoring errors within 0.2°C of target. It idles when there is no net demand, when the requested direction is locked out by outdoor temperature, or when the configured outdoor sensor has no valid value.
+Automatic mode uses room temperature errors weighted by `zone_flow_weight`, ignoring errors within 0.2°C of target. Rooms asking for a direction that outdoor temperature locks out are ignored, so a sun-warmed room cannot stop heating for cold rooms in winter. When no room is more than 0.2°C off target, or opposite demands cancel out, the last direction stays available so that hysteresis and PWM can hold the target; circuits without demand still close. Automatic mode idles when the remaining direction is locked out, or when the configured outdoor sensor has no valid value.
 
 With the defaults, heating is allowed at or below 18°C outdoors and cooling at or above 20°C. A change between heating and cooling normally waits 30 minutes, idling during the wait. The changeover wait is bypassed when outdoor temperature already locks out the previous direction. Explicit `heat` and `cool` modes bypass these automatic lockouts.
 
@@ -601,7 +601,7 @@ After changing `configuration.yaml`, use one of these options:
 
 Thermozona re-imports YAML on setup and reload so the YAML file remains the source of truth.
 
-During integration unload/reload, pending control work is cancelled and circuits are closed. Startup holds control off until the mode and flow output platforms are ready. A missing or unavailable external mode entity keeps control off. Invalid room temperatures close the affected zone and reset its PWM state.
+During integration unload/reload, pending control work is cancelled and circuits are closed, even if releasing a hot-water request fails. Startup holds control off until the mode and flow output platforms are ready. A missing or unavailable external mode entity keeps control off. Invalid room temperatures close the affected zone and reset its PWM state.
 
 ## Debugging
 
@@ -693,7 +693,7 @@ The request entity must connect to your installation's existing protected start/
 
 `sensor.thermozona_hot_water` exposes temperature, SOC, request ownership, the selected window, and errors. This first implementation uses the timing and thresholds above; it does not replace native hygiene cycles or calculate stored energy from temperature.
 
-Hot-water demand takes priority over the shared compressor. Configure `active_sensors` with the heat pump’s native DHW and bus-demand signals. CV demand and temporary house-charging headroom pause while a boiler request or native cycle is active, including the minimum-runtime stop delay. Unknown configured activity signals also suspend CV demand. The house planner excludes the reserved boiler window plus 15 minutes; normal room targets remain unchanged.
+Hot-water demand takes priority over the shared compressor. Configure `active_sensors` with the heat pump’s native DHW and bus-demand signals. CV demand and temporary house-charging headroom pause while a boiler request or native cycle is active, including the minimum-runtime stop delay. Unknown request or configured activity signals also suspend CV demand in `monitor` and `auto`. In `off`, only a signal that is actually active suspends CV demand, so an unavailable helper cannot stop heating. The house planner excludes the reserved boiler window plus 15 minutes; normal room targets remain unchanged.
 
 With `heating_active_sensor`, a request stays `waiting_for_start` until the native
 activity signal confirms heating. Use the heat pump's DHW activity signal, not
